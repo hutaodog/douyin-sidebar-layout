@@ -381,6 +381,7 @@ function Start-DouyinTarget {
         }
     }
     $childEnvironment.Remove('ELECTRON_RUN_AS_NODE')
+    $childEnvironment.Remove('NODE_OPTIONS')
     Start-DouyinNativeProcess -StartInfo $startInfo
 }
 

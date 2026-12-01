@@ -79,6 +79,7 @@ function Start-DouyinNativeProcess {
     Assert-True (Test-DouyinSamePath ([IO.Path]::GetDirectoryName($StartInfo.FileName)) $StartInfo.WorkingDirectory) 'Working directory must match the selected executable'
     Assert-True (-not $StartInfo.UseShellExecute) 'Child environment requires UseShellExecute=false'
     Assert-True (-not $StartInfo.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) 'Electron Node mode must not leak into the launched child'
+    Assert-True (-not $StartInfo.EnvironmentVariables.ContainsKey('NODE_OPTIONS')) 'Node options must not leak into the launched child'
     $script:StartCalls += $StartInfo.FileName
 }
 function New-TestProcess {
@@ -495,14 +496,20 @@ try {
     }
     Test-Case 'Child restart strips Electron Node mode without changing parent environment' {
         $f = New-TestFixture
-        $oldValue = [Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE', 'Process')
+        $oldElectron = [Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE', 'Process')
+        $oldNodeOptions = [Environment]::GetEnvironmentVariable('NODE_OPTIONS', 'Process')
         try {
             [Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE', '1', 'Process')
+            [Environment]::SetEnvironmentVariable('NODE_OPTIONS', '--require=not-a-real-module', 'Process')
             $null = Invoke-TestFixture $f -Restart
             Assert-Equal ([Environment]::GetEnvironmentVariable('ELECTRON_RUN_AS_NODE', 'Process')) '1'
+            Assert-Equal ([Environment]::GetEnvironmentVariable('NODE_OPTIONS', 'Process')) '--require=not-a-real-module'
             Assert-Equal $script:StartCalls.Count 1
         }
-        finally { [Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE', $oldValue, 'Process') }
+        finally {
+            [Environment]::SetEnvironmentVariable('ELECTRON_RUN_AS_NODE', $oldElectron, 'Process')
+            [Environment]::SetEnvironmentVariable('NODE_OPTIONS', $oldNodeOptions, 'Process')
+        }
     }
     Test-Case 'CMD subprocesses pass only fixed actions and preserve exit codes in Unicode/space paths' {
         $f = New-TestFixture
