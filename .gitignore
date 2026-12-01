@@ -1,5 +1,6 @@
 # Local artifact analysis, live-app DOM probes, screenshots and diagnostics
 .local/
+scripts/
 *.log
 *.bak
 
