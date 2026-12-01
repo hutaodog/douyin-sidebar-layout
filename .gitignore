@@ -1,0 +1,30 @@
+# Local artifact analysis, live-app DOM probes, screenshots and diagnostics
+.local/
+*.log
+*.bak
+
+# Runtime/build dependencies
+node_modules/
+dist/
+.DS_Store
+
+# Private credentials, keys, tokens, and user environment
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.pfx
+*.p12
+*.keystore
+*.jks
+*credential*
+*credentials*
+*token*
+*secret*
+*password*
+*cookie*
+*.crt
+*.der
+*.sqlite
+*.sqlite3
