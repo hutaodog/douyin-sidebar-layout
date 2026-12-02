@@ -12,7 +12,7 @@
     win = win || window;
     doc = doc || document;
 
-    var VERSION = '1.2.0';
+    var VERSION = '1.3.0';
     var TOGGLE_ID = 'douyin-sidebar-layout-toggle';
     var STYLE_ID = 'douyin-sidebar-layout-style';
     var BODY_STATE = 'data-douyin-sidebar-layout';
@@ -31,7 +31,6 @@
       { selector: '.tab-microgame, .tab-game', label: '小游戏' }
     ];
     var ACTIONS = [
-      { key: 'recharge', label: '充钻石' },
       { key: 'wallpaper', label: '壁纸' },
       { key: 'notifications', label: '通知' },
       { key: 'messages', label: '消息' },
@@ -62,6 +61,11 @@
     var expandedWidth = 160;
     var layoutWidth = null;
     var spring = null;
+    var dockScrollTop = 0;
+    var hiddenEntries = [];
+    var extraLayoutState = { styleElements: [] };
+    var animationActive = false;
+    var deferredRefresh = false;
     var windowControls = [
       { key: 'pin', label: '窗口置顶', selector: '[data-e2e="header-on-top"]', control: true },
       { key: 'minimize', label: '最小化', selector: '[data-e2e="header-minimize"]', control: true },
@@ -380,8 +384,9 @@
     function restoreProperty(element, name) {
       if (!element || !element.style || !element.__douyinSidebarStyle || !element.__douyinSidebarStyle[name]) return;
       var saved = element.__douyinSidebarStyle[name];
-      if (saved.present) element.style.setProperty(name, saved.value, saved.priority);
-      else element.style.removeProperty(name);
+      if (saved.present) {
+        if (element.style.getPropertyValue(name) !== saved.value || element.style.getPropertyPriority(name) !== saved.priority) element.style.setProperty(name, saved.value, saved.priority);
+      } else if (element.style.getPropertyValue(name) !== '') element.style.removeProperty(name);
     }
 
     function getNodeCandidates(selector) {
@@ -411,7 +416,8 @@
         var group = groups[i];
         if (!group.isConnected || group.closest && group.closest('.semi-portal')) continue;
         var box = rect(group);
-        if (box.top < -8 || box.top > 100 || box.left < -4 || box.right > win.innerWidth + 4) continue;
+        var compressed = extraLayoutState.header && extraLayoutState.header.contains(group);
+        if (box.top < (compressed ? -64 : -8) || box.top > 100 || box.left < -4 || box.right > win.innerWidth + 4) continue;
         var mapped = 0;
         ACTIONS.forEach(function (action) {
           if (findActionComponent(group, action.label)) mapped++;
@@ -434,7 +440,7 @@
     }
 
     function inPopupTree(node) {
-      try { return !!(node.closest && node.closest('.semi-portal,[role="menu"],[role="menuitem"],.semi-dropdown')); }
+      try { return !!(node.closest && node.closest('.semi-portal,[role="menu"],[role="menuitem"],.semi-dropdown,.FYnN9uYV,.h4SyTldT,.mahkhHpk')); }
       catch (_) { return false; }
     }
 
@@ -501,7 +507,8 @@
           var box = rect(image);
           var avatarMarker = null;
           try { avatarMarker = image.closest('[data-e2e="live-avatar"]'); } catch (_) {}
-          if (!avatarMarker || !visible(image) || box.top < -6 || box.top > 72 || box.left < win.innerWidth * 0.80 || box.width < 18 || box.width > 70 || box.height < 18 || box.height > 70) continue;
+          var compressed = extraLayoutState.header && extraLayoutState.header.contains(image);
+          if (!avatarMarker || !visible(image) || box.top < (compressed ? -64 : -6) || box.top > 72 || box.left < win.innerWidth * 0.80 || box.width < 18 || box.width > 70 || box.height < 18 || box.height > 70) continue;
           var current = image;
           var depth = 0;
           while (current && current !== component && depth++ < 6) {
@@ -519,6 +526,117 @@
 
     function findLabelNode(actionRoot, label) {
       return findTextLeaf(actionRoot, label);
+    }
+
+    function hideEntry(node) {
+      if (!node || hiddenEntries.some(function (record) { return record.node === node; })) return;
+      hiddenEntries.push({ node: node, value: node.getAttribute('data-douyin-sidebar-layout-hidden') });
+      node.setAttribute('data-douyin-sidebar-layout-hidden', 'true');
+    }
+
+    function updateHiddenEntries() {
+      var routes = [];
+      try { routes = doc.querySelectorAll('.tab-series, .tab-short_drama, .tab-microgame, .tab-game'); } catch (_) {}
+      Array.prototype.forEach.call(routes, hideEntry);
+      var recharge = findVisibleAction('充钻石', findToolbarGroup());
+      if (recharge) hideEntry(recharge.root);
+    }
+
+    function restoreExtraLayout() {
+      restoreOwnedStyles(extraLayoutState);
+      extraLayoutState.header = null;
+      hiddenEntries.forEach(function (record) {
+        if (record.value === null) record.node.removeAttribute('data-douyin-sidebar-layout-hidden');
+        else record.node.setAttribute('data-douyin-sidebar-layout-hidden', record.value);
+      });
+      hiddenEntries = [];
+    }
+
+    function findSearch() {
+      var input = null;
+      try { input = doc.querySelector('[data-e2e="searchbar-input"]'); } catch (_) {}
+      if (!input) return null;
+      var root = null;
+      try { root = input.closest('.ov6B8lHR'); } catch (_) {}
+      if (!root) return null;
+      var button = root.querySelector('[data-e2e="searchbar-button"]');
+      if (!button) return null;
+      return { root: root, input: input, button: button, triggerRoot: button, observerRoot: root.parentElement };
+    }
+
+    function moveSearch(found, index, navBox, collapsed) {
+      moveAction({ key: 'search', label: '搜索' }, found, index, navBox, collapsed);
+      var state = actionStates.search;
+      state.search = found;
+      if (!state.searchClickHandler) {
+        state.originalPlaceholder = found.input.getAttribute('placeholder');
+        found.input.setAttribute('placeholder', '搜索');
+        state.searchClickHandler = function (event) {
+          if (doc.body.getAttribute(BODY_STATE) !== 'collapsed') return;
+          if (event.preventDefault) event.preventDefault();
+          if (event.stopPropagation) event.stopPropagation();
+          state.pendingFocus = true;
+          setCollapsed(false);
+        };
+        state.root.addEventListener('click', state.searchClickHandler, true);
+      }
+      var frame = found.input.parentElement;
+      var bar = frame && frame.parentElement;
+      state.inputFrame = frame;
+      [frame, bar, bar && bar.parentElement].forEach(function (node) {
+        if (!node) return;
+        setActionStyle(state, node, 'min-width', '0');
+        setActionStyle(state, node, 'max-width', '100%');
+        setActionStyle(state, node, 'height', '40px');
+        setActionStyle(state, node, 'box-sizing', 'border-box');
+        setActionStyle(state, node, 'transition-property', 'none');
+      });
+      if (bar) {
+        setActionStyle(state, bar, 'display', 'flex');
+        setActionStyle(state, bar, 'padding', '0');
+        setActionStyle(state, bar, 'gap', '0');
+      }
+      if (frame) {
+        setActionStyle(state, frame, 'flex', '1 1 0%');
+        setActionStyle(state, frame, 'overflow', 'hidden');
+      }
+      ['width', 'max-width'].forEach(function (name) { setActionStyle(state, found.input, name, '100%'); });
+      setActionStyle(state, found.input, 'min-width', '0');
+      setActionStyle(state, found.input, 'font-size', '14px');
+      setActionStyle(state, found.input, 'padding', '0 6px');
+      setActionStyle(state, found.input, 'box-sizing', 'border-box');
+      setActionStyle(state, found.button, 'flex', '0 0 36px');
+      setActionStyle(state, found.button, 'width', '36px');
+      setActionStyle(state, found.button, 'min-width', '36px');
+      setActionStyle(state, found.button, 'height', '40px');
+      setActionStyle(state, found.button, 'padding', '0');
+      setActionStyle(state, found.button, 'justify-content', 'center');
+      var divider = null;
+      try { divider = found.root.querySelector('.S5q6TZQt'); } catch (_) {}
+      if (divider) setActionStyle(state, divider, 'display', 'none');
+      if (state.labelNode) setActionStyle(state, state.labelNode, 'display', 'none');
+      applyActionFrame(state, layoutWidth || navBox.width);
+      var header = doc.getElementById('douyin-header');
+      var right = doc.getElementById('douyin-right-container');
+      if (header && header.contains(found.root) && right) {
+        extraLayoutState.header = header;
+        setActionStyle(extraLayoutState, right, 'padding-top', '0');
+        setActionStyle(extraLayoutState, right, '--header-height', '0px');
+        setActionStyle(extraLayoutState, right, '--header-drag-height', '0px');
+        var ancestor = found.root.parentElement;
+        for (var depth = 0; ancestor && depth < 12; depth++, ancestor = ancestor.parentElement) {
+          setActionStyle(extraLayoutState, ancestor, 'height', '0');
+          setActionStyle(extraLayoutState, ancestor, 'min-height', '0');
+          setActionStyle(extraLayoutState, ancestor, 'padding-top', '0');
+          setActionStyle(extraLayoutState, ancestor, 'padding-bottom', '0');
+          setActionStyle(extraLayoutState, ancestor, 'margin-top', '0');
+          setActionStyle(extraLayoutState, ancestor, 'margin-bottom', '0');
+          setActionStyle(extraLayoutState, ancestor, 'background', 'transparent');
+          setActionStyle(extraLayoutState, ancestor, 'overflow', 'visible');
+          setActionStyle(extraLayoutState, ancestor, 'pointer-events', 'none');
+          if (ancestor === header) break;
+        }
+      }
     }
 
     function ensureActionDock() {
@@ -617,6 +735,12 @@
       if (state.key === 'avatar') {
         try { add(state.root.querySelector('.FYnN9uYV')); } catch (_) {}
       }
+      if (state.key === 'notifications') {
+        try { add(state.root.querySelector('.h4SyTldT')); } catch (_) {}
+      }
+      if (state.key === 'search') {
+        try { add(state.root.querySelector('.mahkhHpk')); } catch (_) {}
+      }
       var fixed = [];
       try { fixed = state.root.querySelectorAll('[id]'); } catch (_) {}
       for (var q = 0; q < fixed.length; q++) {
@@ -639,36 +763,17 @@
       return best;
     }
 
-    function syncActionPortals(state, shown) {
-      if (!state || !state.root) return;
-      var portals = actionPortalRoots(state);
-      (state.portalRoots || []).forEach(function (portal) { if (portals.indexOf(portal) < 0 && portal && portal.isConnected) portals.push(portal); });
-      if (!portals.length) return;
-      var triggerBox = rect(state.triggerRoot || state.root);
-      portals.forEach(function (portal) {
-        if (!state.portalRoots) state.portalRoots = [];
-        if (state.portalRoots.indexOf(portal) < 0) state.portalRoots.push(portal);
-        // Keep child animation/translation intact and compensate on its outer
-        // portal: Douyin 8.8.0 offsets the upload wrapper by -60% and 50px.
-        setActionStyle(state, portal, 'position', 'fixed');
-        setActionStyle(state, portal, 'z-index', '2147483010');
-        if (state.key === 'avatar') {
-          setActionStyle(state, portal, 'max-height', Math.max(100, win.innerHeight - 16) + 'px');
-          setActionStyle(state, portal, 'overflow-y', 'auto');
-        }
-        setActionStyle(state, portal, 'transform', 'none');
-        var outerBox = rect(portal);
-        var size = popupSize(portal);
-        var rowBox = rect(state.root);
-        var left = Math.max(triggerBox.right, rowBox.right) + 8;
-        if (size.width > 0 && left + size.width > win.innerWidth - 8) left = Math.max(8, rowBox.left - size.width - 8);
-        var top = Math.max(8, Math.min(triggerBox.top, win.innerHeight - Math.max(size.height, 24) - 8));
-        var offsetLeft = size.width > 0 ? size.left - outerBox.left : 0;
-        var offsetTop = size.height > 0 ? size.top - outerBox.top : 0;
-        setActionStyle(state, portal, 'left', Math.round(left - offsetLeft) + 'px');
-        setActionStyle(state, portal, 'top', Math.round(top - offsetTop) + 'px');
-        setActionStyle(state, portal, 'right', 'auto');
-        setActionStyle(state, portal, 'bottom', 'auto');
+    function paintActionPortals(state, shown) {
+      if (!state || !state.frame) return;
+      (state.portalFrames || []).forEach(function (record) {
+        var portal = record.node;
+        if (!portal.isConnected) return;
+        var row = state.frame;
+        var left = row.left + row.width + (state.portalAnchorOverflow || 0) + 8;
+        if (left + record.width > win.innerWidth - 8) left = Math.max(8, row.left - record.width - 8);
+        var top = Math.max(8, Math.min(row.top, win.innerHeight - Math.max(record.height, 24) - 8));
+        setActionStyle(state, portal, 'left', Math.round(left - record.offsetLeft) + 'px');
+        setActionStyle(state, portal, 'top', Math.round(top - record.offsetTop) + 'px');
         if (shown) {
           restoreProperty(portal, 'visibility');
           restoreProperty(portal, 'pointer-events');
@@ -679,28 +784,74 @@
       });
     }
 
-    function syncActionPositions() {
-      if (!actionDock || !dockLayout) return;
-      var scrollTop = Number(actionDock.scrollTop) || 0;
-      Object.keys(actionStates).forEach(function (key) {
-        if (!actionStates[key].control) applyActionFrame(actionStates[key], layoutWidth || dockLayout.width);
+    function syncActionPortals(state, shown) {
+      if (!state || !state.root) return;
+      var portals = actionPortalRoots(state);
+      (state.portalRoots || []).forEach(function (portal) { if (portals.indexOf(portal) < 0 && portal && portal.isConnected) portals.push(portal); });
+      state.portalRoots = portals;
+      state.portalAnchorOverflow = portals.length && state.frame ? Math.max(0, rect(state.triggerRoot || state.root).right - state.frame.left - state.frame.width) : 0;
+      state.portalFrames = [];
+      portals.forEach(function (portal) {
+        setActionStyle(state, portal, 'visibility', 'hidden');
+        setActionStyle(state, portal, 'position', 'fixed');
+        setActionStyle(state, portal, 'z-index', '2147483010');
+        setActionStyle(state, portal, 'transform', 'none');
+        setActionStyle(state, portal, 'transition-property', 'opacity');
+        setActionStyle(state, portal, 'animation', 'none');
+        setActionStyle(state, portal, 'right', 'auto');
+        setActionStyle(state, portal, 'bottom', 'auto');
+        if (state.key === 'search') {
+          var searchWidth = Math.max(120, Math.min(420, win.innerWidth - (dockLayout ? dockLayout.left + expandedWidth : expandedWidth) - 24));
+          setActionStyle(state, portal, 'width', searchWidth + 'px');
+          setActionStyle(state, portal, 'min-width', '0');
+          setActionStyle(state, portal, 'max-width', searchWidth + 'px');
+          setActionStyle(state, portal, 'box-sizing', 'border-box');
+          setActionStyle(state, portal, 'max-height', Math.max(100, win.innerHeight - 16) + 'px');
+          setActionStyle(state, portal, 'overflow-y', 'auto');
+        }
+        if (state.key === 'avatar' || state.key === 'notifications') {
+          setActionStyle(state, portal, 'max-height', Math.max(100, win.innerHeight - 16) + 'px');
+          setActionStyle(state, portal, 'overflow-y', 'auto');
+        }
+        if (state.key === 'notifications') {
+          var inner = portal.querySelector('.QwcgihzY');
+          if (inner) {
+            setActionStyle(state, inner, 'transform', 'none');
+            setActionStyle(state, inner, 'transition-property', 'opacity');
+            setActionStyle(state, inner, 'animation', 'none');
+          }
+        }
+        var animated = [];
+        try { animated = portal.querySelectorAll('.semi-dropdown-wrapper, .semi-dropdown-menu, .popShadowAnimation'); } catch (_) {}
+        Array.prototype.forEach.call(animated, function (node) {
+          setActionStyle(state, node, 'transition-property', 'opacity');
+          setActionStyle(state, node, 'animation', 'none');
+        });
+        var outer = rect(portal);
+        var size = popupSize(portal);
+        state.portalFrames.push({ node: portal, width: size.width, height: size.height, offsetLeft: size.width > 0 ? size.left - outer.left : 0, offsetTop: size.height > 0 ? size.top - outer.top : 0 });
       });
+      paintActionPortals(state, shown);
+    }
+
+    function syncActionPositions(readScroll) {
+      if (!actionDock || !dockLayout) return;
+      if (readScroll !== false) dockScrollTop = Number(actionDock.scrollTop) || 0;
       Object.keys(actionStates).forEach(function (key) {
         var state = actionStates[key];
         if (!state || !state.root || !state.root.isConnected) return;
-        if (state.control) return;
-        var index = state.index || 0;
-        var rowTop = dockLayout.top + index * dockLayout.stride - scrollTop;
-        var shown = rowTop >= dockLayout.top - 0.5 && rowTop + 40 <= dockLayout.top + dockLayout.height + 0.5;
-        setActionStyle(state, state.root, 'top', rowTop + 'px');
+        applyActionFrame(state, layoutWidth || dockLayout.width);
+        var row = state.frame;
+        var shown = state.control || row.top >= dockLayout.top - 0.5 && row.top + 40 <= dockLayout.top + dockLayout.height + 0.5;
+        state.shown = shown;
         if (shown) {
           restoreProperty(state.root, 'visibility');
-          restoreProperty(state.root, 'pointer-events');
+          setActionStyle(state, state.root, 'pointer-events', 'auto');
         } else {
           setActionStyle(state, state.root, 'visibility', 'hidden');
           setActionStyle(state, state.root, 'pointer-events', 'none');
         }
-        syncActionPortals(state, shown);
+        paintActionPortals(state, shown);
       });
     }
 
@@ -833,6 +984,11 @@
           setActionStyle(old, siblings[n], 'flex', '0 0 24px');
         }
       }
+      old.badges = [];
+      try {
+        if (!old.control && action.key !== 'avatar' && action.key !== 'search') old.badges = Array.prototype.slice.call(root.querySelectorAll('.semi-badge, .zMTV2bxK')).filter(function (node) { return !inPopupTree(node) && !(node.closest && node.closest('#pushListBoxId')); }).map(function (node) { return { node: node, dots: Array.prototype.slice.call(node.children || []) }; });
+      } catch (_) {}
+      setActionStyle(old, root, 'pointer-events', 'auto');
       setActionStyle(old, root, '-webkit-app-region', 'no-drag');
       setActionStyle(old, root, 'position', 'fixed');
       setActionStyle(old, root, 'right', 'auto');
@@ -862,12 +1018,13 @@
       var control = state.control;
       var rowWidth = control ? mix(32, 28, p) : mix(expandedWidth - 32, 48, p);
       var left = dockLayout.left + (width - rowWidth) / 2;
-      var top = dockLayout.top + state.index * dockLayout.stride - (Number(actionDock.scrollTop) || 0);
+      var top = dockLayout.top + state.index * dockLayout.stride - dockScrollTop;
       if (control) {
         var i = state.controlIndex;
         left = dockLayout.left + mix(16 + i * 32, 6 + (i % 2) * 32, p);
         top = mix(win.innerHeight - 40, win.innerHeight - 68 + Math.floor(i / 2) * 32, p);
       }
+      state.frame = { left: left, top: top, width: rowWidth, height: control ? mix(32, 28, p) : 40 };
       var root = state.root;
       setActionStyle(state, root, 'left', left + 'px');
       setActionStyle(state, root, 'top', top + 'px');
@@ -878,6 +1035,18 @@
       if (control) {
         setActionStyle(state, root, 'justify-content', 'center');
         if (state.labelNode) setActionStyle(state, state.labelNode, 'display', 'none');
+      } else if (state.key === 'search') {
+        if (state.labelNode) setActionStyle(state, state.labelNode, 'display', 'none');
+        if (state.inputFrame) {
+          setActionStyle(state, state.inputFrame, 'display', p > .98 ? 'none' : 'flex');
+          setActionStyle(state, state.inputFrame, 'opacity', String(Math.pow(1 - p, 2)));
+        }
+        if (state.search) {
+          var searchBar = state.inputFrame && state.inputFrame.parentElement;
+          if (searchBar) setActionStyle(state, searchBar, 'justify-content', p > .98 ? 'center' : 'flex-start');
+          setActionStyle(state, state.search.button, 'margin-left', '0');
+          setActionStyle(state, state.search.button, 'margin-right', '0');
+        }
       } else if (state.labelNode) {
         var parent = state.labelNode.parentElement;
         setActionStyle(state, parent, 'gap', mix(12, 0, p) + 'px');
@@ -887,29 +1056,31 @@
         setActionStyle(state, state.labelNode, 'max-width', (80 * (1 - p)) + 'px');
         setActionStyle(state, state.labelNode, 'opacity', String(Math.pow(1 - p, 2)));
       }
-      var badges = [];
-      try { if (!control && state.key !== 'avatar') badges = root.querySelectorAll('.semi-badge, .zMTV2bxK'); } catch (_) {}
-      for (var b = 0; b < badges.length; b++) {
-        if (inPopupTree(badges[b]) || badges[b].closest && badges[b].closest('#pushListBoxId, .FYnN9uYV')) continue;
-        setActionStyle(state, badges[b], 'position', 'fixed');
-        setActionStyle(state, badges[b], 'left', (left + mix(16, 12, p) + 20) + 'px');
-        setActionStyle(state, badges[b], 'top', (top + 4) + 'px');
-        setActionStyle(state, badges[b], 'right', 'auto');
-        setActionStyle(state, badges[b], 'bottom', 'auto');
-        setActionStyle(state, badges[b], 'transform', 'none');
-        var dots = badges[b].children || [];
-        for (var d = 0; d < dots.length; d++) {
-          setActionStyle(state, dots[d], 'left', '0');
-          setActionStyle(state, dots[d], 'right', 'auto');
-          setActionStyle(state, dots[d], 'top', '0');
-          setActionStyle(state, dots[d], 'transform', 'none');
-        }
-      }
+      (state.badges || []).forEach(function (record) {
+        var badge = record.node;
+        setActionStyle(state, badge, 'position', 'fixed');
+        setActionStyle(state, badge, 'left', (left + mix(16, 12, p) + 20) + 'px');
+        setActionStyle(state, badge, 'top', (top + 4) + 'px');
+        setActionStyle(state, badge, 'right', 'auto');
+        setActionStyle(state, badge, 'bottom', 'auto');
+        setActionStyle(state, badge, 'transform', 'none');
+        record.dots.forEach(function (dot) {
+          setActionStyle(state, dot, 'left', '0');
+          setActionStyle(state, dot, 'right', 'auto');
+          setActionStyle(state, dot, 'top', '0');
+          setActionStyle(state, dot, 'transform', 'none');
+        });
+      });
     }
 
     function restoreAction(old) {
       if (!old || !old.root) return;
       var root = old.root;
+      if (old.searchClickHandler) root.removeEventListener('click', old.searchClickHandler, true);
+      if (old.search && old.search.input) {
+        if (old.originalPlaceholder === null) old.search.input.removeAttribute('placeholder');
+        else old.search.input.setAttribute('placeholder', old.originalPlaceholder);
+      }
       if (old.interactionRoot && old.wheelHandler) old.interactionRoot.removeEventListener('wheel', old.wheelHandler, false);
       if (old.interactionRoot && old.focusHandler) old.interactionRoot.removeEventListener('focusin', old.focusHandler, false);
       if (old.ownedLabel && old.ownedLabel.parentElement) old.ownedLabel.parentElement.removeChild(old.ownedLabel);
@@ -1076,14 +1247,20 @@
       if (!navStyle) return;
       var p = collapseProgress(width);
       navStyle.widthNodes.forEach(function (element) {
+        if (p === 0) {
+          ['width', 'min-width', 'max-width', 'flex-basis', 'flex-grow', 'flex-shrink', 'box-sizing', 'transition-property'].forEach(function (property) { restoreProperty(element, property); });
+          return;
+        }
         ['width', 'min-width', 'max-width', 'flex-basis'].forEach(function (property) { setNavigationStyle(navStyle, element, property, width + 'px'); });
         setNavigationStyle(navStyle, element, 'flex-grow', '0');
         setNavigationStyle(navStyle, element, 'flex-shrink', '0');
         setNavigationStyle(navStyle, element, 'box-sizing', 'border-box');
         setNavigationStyle(navStyle, element, 'transition-property', 'none');
-        if (p === 0) ['width', 'min-width', 'max-width', 'flex-basis', 'flex-grow', 'flex-shrink', 'box-sizing', 'transition-property'].forEach(function (property) { restoreProperty(element, property); });
       });
-      if (navStyle.shell) ['--navigation-width', '--navigation-expend-width'].forEach(function (property) { setNavigationStyle(navStyle, navStyle.shell, property, width + 'px'); if (p === 0) restoreProperty(navStyle.shell, property); });
+      if (navStyle.shell) ['--navigation-width', '--navigation-expend-width'].forEach(function (property) {
+        if (p === 0) restoreProperty(navStyle.shell, property);
+        else setNavigationStyle(navStyle, navStyle.shell, property, width + 'px');
+      });
       navStyle.rows.forEach(function (row) {
         if (p === 0) {
           row.nodes.concat(row.children.map(function (child) { return child.node; })).forEach(function (element) {
@@ -1137,18 +1314,26 @@
       }
     }
 
-    function renderLayoutFrame(width) {
+    function renderLayoutFrame(width, settled) {
       if (destroyed || !activeNav || !activeNav.isConnected) return;
       layoutWidth = width;
+      animationActive = !settled;
       applyNavigationFrame(width);
       if (dockLayout && actionDock) {
         dockLayout.width = width;
-        actionDock.style.setProperty('width', width + 'px', 'important');
-        Object.keys(actionStates).forEach(function (key) { if (actionStates[key].control) applyActionFrame(actionStates[key], width); });
-        syncActionPositions();
-        Object.keys(actionStates).forEach(function (key) { if (actionStates[key].control) syncActionPortals(actionStates[key], true); });
+        setImportant(actionDock, 'width', width + 'px');
+        syncActionPositions(false);
       }
-      if (toggle) toggle.style.setProperty('left', (rect(activeNav).left + mix(expandedWidth - 42, 20, collapseProgress(width))) + 'px', 'important');
+      if (toggle) setImportant(toggle, 'left', ((dockLayout ? dockLayout.left : 0) + mix(expandedWidth - 42, 20, collapseProgress(width))) + 'px');
+      if (settled && actionStates.search && actionStates.search.pendingFocus) {
+        var searchState = actionStates.search;
+        searchState.pendingFocus = false;
+        win.setTimeout(function () {
+          if (destroyed || actionStates.search !== searchState || doc.body.getAttribute(BODY_STATE) === 'collapsed') return;
+          try { searchState.search.input.focus({ preventScroll: true }); } catch (_) { try { searchState.search.input.focus(); } catch (_) {} }
+        }, 0);
+      }
+      if (settled && deferredRefresh) { deferredRefresh = false; scheduleRefresh(); }
     }
 
     function restoreNavigation(state) {
@@ -1174,6 +1359,9 @@
       spring = null;
       Object.keys(actionStates).forEach(function (key) { restoreAction(actionStates[key]); });
       actionStates = Object.create(null);
+      restoreExtraLayout();
+      animationActive = false;
+      deferredRefresh = false;
       hiddenRouteLabels.forEach(function (record) {
         try { record.node.removeAttribute(LABEL_ATTRIBUTE); } catch (_) {}
         restoreProperty(record.node, 'display');
@@ -1259,6 +1447,19 @@
       }, 2200);
     }
 
+    function setCollapsed(collapsed) {
+      doc.body.setAttribute(BODY_STATE, collapsed ? 'collapsed' : 'expanded');
+      if (toggle) {
+        toggle.textContent = collapsed ? '›' : '‹';
+        var title = collapsed ? '展开导航栏' : '收起导航栏';
+        toggle.setAttribute('title', title);
+        toggle.setAttribute('aria-label', title);
+        toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      }
+      if (spring) spring.setTarget(collapsed ? 72 : expandedWidth, layoutWidth || expandedWidth);
+      else renderLayoutFrame(collapsed ? 72 : expandedWidth, true);
+    }
+
     function ensureToggle() {
       if (toggle && toggle.isConnected) return toggle;
       toggle = doc.getElementById(TOGGLE_ID);
@@ -1287,16 +1488,7 @@
       toggle.addEventListener('click', function (event) {
         if (event && event.preventDefault) event.preventDefault();
         if (event && event.stopPropagation) event.stopPropagation();
-        var collapsed = doc.body.getAttribute(BODY_STATE) === 'collapsed';
-        doc.body.setAttribute(BODY_STATE, collapsed ? 'expanded' : 'collapsed');
-        toggle.textContent = collapsed ? '‹' : '›';
-        var nextTitle = collapsed ? '收起导航栏' : '展开导航栏';
-        toggle.setAttribute('title', nextTitle);
-        toggle.setAttribute('aria-label', nextTitle);
-        toggle.setAttribute('aria-expanded', collapsed ? 'true' : 'false');
-        if (spring) spring.setTarget(collapsed ? expandedWidth : 72, layoutWidth || expandedWidth);
-        else renderLayoutFrame(collapsed ? expandedWidth : 72);
-        scheduleRefresh();
+        setCollapsed(doc.body.getAttribute(BODY_STATE) !== 'collapsed');
       }, true);
       doc.body.appendChild(toggle);
       if (api) api.toggle = toggle;
@@ -1309,6 +1501,7 @@
       ownedStyle = style;
       style.id = STYLE_ID;
       style.textContent =
+        '[data-douyin-sidebar-layout-hidden="true"]{display:none!important;}' +
         '[' + ROW_ATTRIBUTE + '="recharge"]:hover,' +
         '[' + ROW_ATTRIBUTE + '="wallpaper"]:hover,' +
         '[' + ROW_ATTRIBUTE + '="notifications"]:hover,' +
@@ -1324,6 +1517,7 @@
 
     function refresh() {
       if (destroyed || !doc.body || !doc.documentElement) return null;
+      updateHiddenEntries();
       var routeItems = getRouteItems();
       var nav = findNavigation(routeItems);
       if (!nav) {
@@ -1353,6 +1547,8 @@
         ? { root: savedAvatar.root, triggerRoot: savedAvatar.triggerRoot, labelNode: null, observerRoot: savedAvatar.observerRoot, box: rect(savedAvatar.root) }
         : findAvatarAction(toolbarGroup);
       if (avatar) foundActions.push({ action: { key: 'avatar', label: '' }, found: avatar });
+      var search = findSearch();
+      if (search) foundActions.push({ action: { key: 'search', label: '搜索' }, found: search });
       actionProbeComplete = ACTIONS.every(function (action) { return foundActions.some(function (item) { return item.action.key === action.key; }); });
       var foundControls = [];
       windowControls.forEach(function (action, controlIndex) {
@@ -1386,9 +1582,11 @@
       actionDock.style.setProperty('height', dockLayout.height + 'px', 'important');
       actionDockSpacer.style.setProperty('height', Math.max(1, foundActions.length) * dockLayout.stride + 'px', 'important');
       if (actionDock.scrollTop > actionDock.scrollHeight - actionDock.clientHeight) actionDock.scrollTop = Math.max(0, actionDock.scrollHeight - actionDock.clientHeight);
+      dockScrollTop = Number(actionDock.scrollTop) || 0;
       limitNavigationHeight(nav, dockLayout.top);
       foundActions.forEach(function (item, index) {
-        moveAction(item.action, item.found, index, navBox, collapsed);
+        if (item.action.key === 'search') moveSearch(item.found, index, navBox, collapsed);
+        else moveAction(item.action, item.found, index, navBox, collapsed);
       });
 
       foundControls.forEach(function (item, index) { moveAction(item.action, item.found, index, navBox, collapsed); });
@@ -1403,6 +1601,8 @@
         if (activeKeys.indexOf(key) < 0) { restoreAction(actionStates[key]); delete actionStates[key]; }
       });
 
+      syncActionPositions();
+      Object.keys(actionStates).forEach(function (key) { syncActionPortals(actionStates[key], actionStates[key].shown !== false); });
       var button = ensureToggle();
       var nextTitle = collapsed ? '展开导航栏' : '收起导航栏';
       button.textContent = collapsed ? '›' : '‹';
@@ -1426,6 +1626,7 @@
       if (destroyed || refreshTimer !== null) return;
       refreshTimer = win.setTimeout(function () {
         refreshTimer = null;
+        if (animationActive) { deferredRefresh = true; return; }
         refresh();
       }, 180);
     }
@@ -1454,6 +1655,22 @@
     var Observer = win.MutationObserver;
     if (Observer) {
       observer = new Observer(function (mutations) {
+        var popupOnly = mutations.length > 0;
+        for (var p = 0; p < mutations.length; p++) {
+          var mutation = mutations[p];
+          var ownedPopup = inPopupTree(mutation.target);
+          if (!ownedPopup && mutation.addedNodes) {
+            for (var a = 0; a < mutation.addedNodes.length; a++) {
+              var added = mutation.addedNodes[a];
+              if (added.nodeType === 1 && inPopupTree(added)) { ownedPopup = true; break; }
+            }
+          }
+          if (!ownedPopup) popupOnly = false;
+        }
+        // MutationObserver runs before paint: position new/visible native panels
+        // immediately instead of letting the header-era location flash for 180ms.
+        Object.keys(actionStates).forEach(function (key) { syncActionPortals(actionStates[key], actionStates[key].shown !== false); });
+        if (popupOnly) return;
         for (var i = 0; i < mutations.length; i++) {
           var target = mutations[i].target;
           if (toggle && (target === toggle || toggle.contains(target))) continue;

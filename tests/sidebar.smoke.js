@@ -21,7 +21,7 @@ class Element {
   constructor(doc, tag, attrs = {}, box = {}) {
     this.ownerDocument = doc; this.tagName = tag.toUpperCase(); this.children = [];
     this.parentElement = null; this.attributes = Object.create(null); this.style = new Style();
-    this._text = ''; this._listeners = Object.create(null); this.scrollTop = 0;
+    this._text = ''; this._listeners = Object.create(null); this._captureListeners = Object.create(null); this.scrollTop = 0;
     if (doc._nodes) doc._nodes.push(this);
     this._box = Object.assign({ left: 0, top: 0, width: 80, height: 32 }, box);
     Object.keys(attrs).forEach((key) => this.setAttribute(key, attrs[key]));
@@ -36,6 +36,7 @@ class Element {
   get innerText() { return this.textContent; }
   get clientHeight() { return parseFloat(this.style.getPropertyValue('height')) || this._box.height; }
   get scrollHeight() { return Math.max(this.clientHeight, ...this.children.map(c => parseFloat(c.style.getPropertyValue('height')) || c._box.height)); }
+  focus() { this.ownerDocument.activeElement = this; this._focusCount = (this._focusCount || 0) + 1; }
   appendChild(child) { child.parentElement=this; child.ownerDocument=this.ownerDocument; this.children.push(child); return child; }
   removeChild(child) { const i=this.children.indexOf(child); if(i>=0){this.children.splice(i,1);child.parentElement=null;} return child; }
   contains(node) { let n=node; while(n){if(n===this)return true;n=n.parentElement;} return false; }
@@ -47,6 +48,7 @@ class Element {
   querySelectorAll(selector){return descendants(this).filter(n=>selector.split(',').some(s=>matches(n,s.trim())));}
   querySelector(selector){return this.querySelectorAll(selector)[0]||null;}
   getBoundingClientRect(){
+     for(let n=this;n;n=n.parentElement)if(n.getAttribute('data-douyin-sidebar-layout-hidden')==='true')return {left:0,top:0,right:0,bottom:0,width:0,height:0,x:0,y:0};
     const widthValue=this.style.getPropertyValue('width'),heightValue=this.style.getPropertyValue('height');
     let width=parseFloat(widthValue),height=parseFloat(heightValue);
     if(widthValue.endsWith('%')&&this.parentElement)width=this.parentElement.getBoundingClientRect().width*width/100;
@@ -74,25 +76,32 @@ class Element {
     const right=left+width,bottom=top+height;
     return {left,top,right,bottom,width,height,x:left,y:top};
   }
-  addEventListener(type,fn){(this._listeners[type] ||= []).push(fn);}
-  removeEventListener(type,fn){this._listeners[type]=(this._listeners[type]||[]).filter(f=>f!==fn);}
+  addEventListener(type,fn,options){const capture=options===true||!!(options&&options.capture);((capture?this._captureListeners:this._listeners)[type] ||= []).push(fn);}
+  removeEventListener(type,fn,options){const capture=options===true||!!(options&&options.capture),store=capture?this._captureListeners:this._listeners;store[type]=(store[type]||[]).filter(f=>f!==fn);}
   dispatchEvent(event){
     event.target=this;
-    for(let current=this;current;current=event.bubbles&&!event.cancelBubble?current.parentElement:null){
-      event.currentTarget=current;
-      for(const fn of [...(current._listeners[event.type]||[])])fn.call(current,event);
-    }
+    const path=[];for(let n=this;n;n=n.parentElement)path.push(n);
+    for(let i=path.length-1;i>0&&!event.cancelBubble;i--){const current=path[i];event.currentTarget=current;for(const fn of [...(current._captureListeners[event.type]||[])])fn.call(current,event);}
+    if(!event.cancelBubble){event.currentTarget=this;for(const fn of [...(this._captureListeners[event.type]||[]),...(this._listeners[event.type]||[])])fn.call(this,event);}
+    for(let i=1;event.bubbles&&i<path.length&&!event.cancelBubble;i++){const current=path[i];event.currentTarget=current;for(const fn of [...(current._listeners[event.type]||[])])fn.call(current,event);}
     return !event.defaultPrevented;
   }
 }
 function descendants(n){return n.children.flatMap(c=>[c,...descendants(c)]);}
 function matches(node, selector){
   selector=selector.trim(); if(!selector)return false;
-  const tag=selector.match(/^[a-zA-Z][\w-]*/); if(tag&&node.tagName.toLowerCase()!==tag[0].toLowerCase())return false;
-  for(const m of selector.matchAll(/\.([\w-]+)/g))if(!node.className.split(/\s+/).includes(m[1]))return false;
-  for(const m of selector.matchAll(/#([\w-]+)/g))if(node.id!==m[1])return false;
-  for(const m of selector.matchAll(/\[([^\]=]+)(?:=["']?([^\]"']+)["']?)?\]/g))if(node.getAttribute(m[1])===null||(m[2]!==undefined&&node.getAttribute(m[1])!==m[2]))return false;
-  return !!(tag||selector.includes('.')||selector.includes('#')||selector.includes('['));
+  const parts=selector.match(/[^\s>]+|>/g)||[];
+  function test(e,s){
+    if(!e||!s)return false;
+    const tag=s.match(/^[a-zA-Z][\w-]*|^\*/);if(tag&&tag[0]!=='*'&&e.tagName.toLowerCase()!==tag[0].toLowerCase())return false;
+    for(const m of s.matchAll(/\.([\w-]+)/g))if(!e.className.split(/\s+/).includes(m[1]))return false;
+    for(const m of s.matchAll(/#([\w-]+)/g))if(e.id!==m[1])return false;
+    for(const m of s.matchAll(/\[([^\]=]+)(?:\s*=\s*(?:["']([^"']*)["']|([^\]]+)))?\]/g)){const v=e.getAttribute(m[1].trim()),x=m[2]!==undefined?m[2]:m[3]&&m[3].trim();if(v===null||(x!==undefined&&v!==x))return false;}
+    return !!(tag||s.includes('.')||s.includes('#')||s.includes('['));
+  }
+  let i=parts.length-1,current=node;if(!test(current,parts[i--]))return false;
+  while(i>=0){if(parts[i]==='>'){i--;const wanted=parts[i--];current=current&&current.parentElement;if(!test(current,wanted))return false;}else{const wanted=parts[i--];let a=current&&current.parentElement;while(a&&!test(a,wanted))a=a.parentElement;if(!a)return false;current=a;}}
+  return true;
 }
 class Document {
   constructor(){this._nodes=[];this.documentElement=new Element(this,'html');this.head=new Element(this,'head');this.body=new Element(this,'body');this.documentElement.appendChild(this.head);this.documentElement.appendChild(this.body);this.readyState='complete';}
@@ -104,7 +113,7 @@ class Document {
 }
 function makeWindow(doc){let timer=0;const pending=new Map(),observers=[];return{
   document:doc,location:{hostname:'www.douyin.com'},innerWidth:1440,innerHeight:900,_observers:observers,
-  getComputedStyle(node,pseudo){return{display:node.style.getPropertyValue('display')||'block',visibility:node.style.getPropertyValue('visibility')||'visible',opacity:node.style.getPropertyValue('opacity')||'1',overflowY:node.style.getPropertyValue('overflow-y')||'visible',position:node.style.getPropertyValue('position')||'static',backgroundImage:'none',content:'normal'};},
+  getComputedStyle(node,pseudo){let hidden=false;for(let n=node;n;n=n.parentElement)if(n.getAttribute('data-douyin-sidebar-layout-hidden')==='true')hidden=true;return{display:hidden?'none':node.style.getPropertyValue('display')||'block',visibility:node.style.getPropertyValue('visibility')||'visible',opacity:node.style.getPropertyValue('opacity')||'1',overflowY:node.style.getPropertyValue('overflow-y')||'visible',position:node.style.getPropertyValue('position')||'static',backgroundImage:'none',content:'normal'};},
   setTimeout(fn){const id=++timer;pending.set(id,fn);return id;},clearTimeout(id){pending.delete(id);},flushTimeouts(){const jobs=[...pending.values()];pending.clear();jobs.forEach(fn=>fn());},
   setInterval(){return ++timer;},clearInterval(){},addEventListener(){},removeEventListener(){},MutationObserver:class{constructor(callback){this.callback=callback;this.targets=[];observers.push(this);}observe(node,options){this.targets.push({node,options});}disconnect(){this.targets=[];}}
 };}
@@ -113,7 +122,7 @@ function inlineStyles(node){return Object.keys(node.style.values).sort().map(nam
 function listeners(node){return Object.keys(node._listeners).sort().filter(type=>node._listeners[type].length).map(type=>[type,[...node._listeners[type]]]);}
 function click(node){node.dispatchEvent({type:'click',bubbles:true,preventDefault(){this.defaultPrevented=true;},stopPropagation(){this.cancelBubble=true;}});}
 function nodeName(node){return node.tagName+(node.id?'#'+node.id:'')+(node.className?'.'+node.className.replace(/\s+/g,'.'):'')+(node.getAttribute('data-e2e')?'['+node.getAttribute('data-e2e')+']':'');}
-function buildFixture({deferExtras=false,nativeAvatarMenu=false}={}){
+function buildFixture({deferExtras=false,nativeAvatarMenu=false,deferToolbar=false}={}){
   const doc=new Document(),win=makeWindow(doc);
   const app=el(doc,doc.body,'main',{id:'root'},{left:0,top:0,width:1440,height:900});
   const shell=el(doc,app,'div',{class:'windows-os header-ui'},{left:0,top:0,width:1440,height:900});
@@ -133,12 +142,13 @@ function buildFixture({deferExtras=false,nativeAvatarMenu=false}={}){
   });
   const scroll=el(doc,nav,'div',{class:'native-scroll'},{left:0,top:72,width:160,height:1199});scroll.style.setProperty('overflow-y','scroll');
   const routeList=el(doc,scroll,'div',{class:'route-list'},{left:0,top:72,width:160,height:484});
-  const routes=[['tab-discover','精选'],['tab-recommend','推荐'],['tab-aisearch','AI抖音'],['tab-follow','关注'],['tab-friend','朋友'],['tab-user_self','我的'],['tab-live','直播'],['tab-vs','放映厅'],['tab-series','短剧'],['tab-microgame','小游戏']];
+  const routes=[['tab-discover','精选'],['tab-recommend','推荐'],['tab-aisearch','AI抖音'],['tab-follow','关注'],['tab-friend','朋友'],['tab-user_self','我的'],['tab-live','直播'],['tab-vs','放映厅'],['tab-series tab-short_drama','短剧'],['tab-microgame tab-game','小游戏']];
   const routeRows=routes.map(([klass,label],i)=>{
     const y=74+i*42;
     const row=el(doc,routeList,'div',{class:'kCzNsmN5'},{left:16,top:y,width:128,height:40});
     const wrap=el(doc,row,'div',{}, {left:16,top:y,width:128,height:40});
-    const item=el(doc,wrap,'div',{class:klass},{left:16,top:y,width:128,height:40});
+    const itemAttrs={class:klass};if(klass.includes('tab-game'))itemAttrs['data-douyin-sidebar-layout-hidden']='native-state';
+     const item=el(doc,wrap,'div',itemAttrs,{left:16,top:y,width:128,height:40});
     const anchor=el(doc,item,'a',{class:'RZuwF26I'},{left:16,top:y,width:128,height:40});
     const icon=el(doc,anchor,'svg',{}, {left:30,top:y+8,width:18,height:18});
     const txt=el(doc,anchor,'span',{}, {left:60,top:y+8,width:60,height:20},label);
@@ -149,8 +159,25 @@ function buildFixture({deferExtras=false,nativeAvatarMenu=false}={}){
     txt.style.setProperty('width','60px');txt.style.setProperty('opacity','0.9','important');txt.style.setProperty('margin-left','8px');
     return {row,wrap,item,anchor,icon,txt};
   });
-  const right=el(doc,shell,'div',{id:'douyin-right-container'},{left:160,top:0,width:1280,height:900});
-  const header=el(doc,right,'header',{}, {left:160,top:0,width:1280,height:56});
+  const hiddenAliases=[];
+   const right=el(doc,shell,'div',{id:'douyin-right-container'},{left:160,top:0,width:1280,height:900});
+  const header=el(doc,right,'header',{id:'douyin-header'}, {left:160,top:0,width:1280,height:56});
+   right.style.setProperty('padding-top','56px');
+   header.style.setProperty('height','56px');header.style.setProperty('overflow','hidden');
+   const searchShell=el(doc,header,'div',{class:'GjgTnTzB'},{left:190,top:6,width:340,height:44});
+   const searchRoot=el(doc,searchShell,'div',{class:'ov6B8lHR'},{left:190,top:6,width:340,height:44});
+   const searchPanel=el(doc,searchRoot,'div',{class:'zPZkM57p'},{left:190,top:6,width:340,height:44});
+   const searchBar=el(doc,searchPanel,'div',{class:'GySDQyGR'},{left:190,top:6,width:340,height:44});
+   const searchFrame=el(doc,searchBar,'div',{class:'qTaE0VU_'},{left:196,top:10,width:190,height:36});
+   const searchInput=el(doc,searchFrame,'input',{'data-e2e':'searchbar-input',placeholder:'搜索你感兴趣的内容'},{left:200,top:10,width:180,height:36});
+   searchInput.style.setProperty('width','180px');searchInput.style.setProperty('font-size','14px');
+   const searchDivider=el(doc,searchBar,'div',{class:'S5q6TZQt'},{left:390,top:16,width:1,height:24});
+   const searchButton=el(doc,searchBar,'button',{'data-e2e':'searchbar-button'},{left:396,top:10,width:80,height:36});
+   const searchIcon=el(doc,searchButton,'svg',{}, {left:402,top:18,width:18,height:18});
+   const searchTitle=el(doc,searchButton,'span',{class:'btn-title'},{left:425,top:18,width:48,height:20},'搜索');
+   let nativeSearchClicks=0;const nativeSearchClick=()=>{nativeSearchClicks++;};searchButton.addEventListener('click',nativeSearchClick);
+   const suggestions=el(doc,searchRoot,'div',{class:'mahkhHpk'},{left:190,top:50,width:2306,height:420});
+   suggestions.style.setProperty('display','none');
   const menu=el(doc,header,'div',{id:'douyin-header-menuCt'},{left:1020,top:6,width:400,height:44});
   const group=el(doc,menu,'div',{class:'GLoxxgrP'},{left:1020,top:6,width:400,height:44});
   const actions=[];
@@ -172,10 +199,21 @@ function buildFixture({deferExtras=false,nativeAvatarMenu=false}={}){
     txt.style.setProperty('font-size','12px');txt.style.setProperty('line-height','20px','important');
     const icon=trigger.querySelector('svg, i');
     icon.style.setProperty('width','18px');icon.style.setProperty('height','18px','important');
-    if(deferExtras&&i<2)group.removeChild(root);
+    if(deferExtras&&label==='壁纸')group.removeChild(root);
     actions.push({label,root,trigger,txt,icon});
   });
-  // An unrelated floating portal carries duplicate toolbar words and cannot become a trigger root.
+  const noticeAction=actions.find(action=>action.label==='通知');
+   const noticePanel=el(doc,noticeAction.root,'div',{class:'h4SyTldT'},{left:1050,top:48,width:220,height:176});
+   const noticeGroup=el(doc,noticePanel,'div',{class:'QwcgihzY'},{left:1050,top:48,width:220,height:176});
+   const noticeInner=el(doc,noticeGroup,'div',{class:'IEv8oDS8'},{left:1050,top:48,width:220,height:176});
+   const noticeList=el(doc,noticeInner,'div',{'data-e2e':'listDlgTest-container'},{left:1050,top:48,width:220,height:176});
+   const noticeTypeList=el(doc,noticeList,'div',{id:'noticeTypeList'},{left:1050,top:48,width:220,height:176});
+   const noticeIcon=el(doc,noticeTypeList,'svg',{}, {left:1064,top:62,width:18,height:18});
+    el(doc,noticeTypeList,'div',{class:'notice-scroll-content'},{left:1064,top:82,width:190,height:380});
+   noticeIcon.style.setProperty('width','18px');noticeIcon.style.setProperty('height','18px');
+   noticeTypeList.style.setProperty('overflow-y','auto');
+   let noticeClicks=0;noticePanel.addEventListener('click',()=>{noticeClicks++;});
+   // An unrelated floating portal carries duplicate toolbar words and cannot become a trigger root.
   const portal=el(doc,doc.body,'div',{class:'semi-portal'},{left:0,top:0,width:0,height:0});
   const portalInner=el(doc,portal,'div',{class:'semi-portal-inner'},{left:1100,top:50,width:0,height:0});
   const popup=el(doc,portalInner,'div',{id:'upload-menu',class:'semi-dropdown-wrapper semi-dropdown-wrapper-show',role:'tooltip'},{left:1100,top:50,width:180,height:130});
@@ -215,9 +253,12 @@ function buildFixture({deferExtras=false,nativeAvatarMenu=false}={}){
     return {key,marker,span,root,icon,nativeClick,get nativeClicks(){return nativeClicks;}};
   });
   avatarImg.style.setProperty('width','30px');avatarImg.style.setProperty('height','30px');
+  const hiddenCandidates=[routeRows[8].item,routeRows[9].item,...hiddenAliases,actions[0].root];
+  const hiddenEntries=hiddenCandidates.map(node=>({node,attribute:node.getAttribute('data-douyin-sidebar-layout-hidden')}));
   const originalNodes=doc._nodes.map(node=>({node,styles:inlineStyles(node),listeners:listeners(node),parent:node.parentElement}));
+  if(deferToolbar)menu.removeChild(group);
   function mountExtra(index){
-    const action=actions[index];assert.ok(index<2&&!action.root.isConnected,'mount only a pending native toolbar action');
+    const action=actions[index];assert.ok(index===1&&!action.root.isConnected,'mount only the pending wallpaper action; recharge is never a layout action');
     group.appendChild(action.root);
     let observed=false;
     for(const observer of win._observers){
@@ -229,9 +270,51 @@ function buildFixture({deferExtras=false,nativeAvatarMenu=false}={}){
     assert.ok(observed,'keep observing the native toolbar while actions are still missing');
     win.flushTimeouts();
   }
-  return {doc,win,app,shell,nav,scroll,routeList,routeRows,logo,footer,footerItems,right,header,menu,group,actions,portal,portalInner,popup,avatar,avatarTrigger,avatarImg,userMenu,userMenuIcon,rightmost,divider,pinShell,pinTrigger,controlShell,controls,originalNodes,mountExtra};
+  return {doc,win,app,shell,nav,scroll,routeList,routeRows,hiddenAliases,logo,footer,footerItems,right,header,menu,group,actions,searchShell,searchRoot,searchPanel,searchBar,searchFrame,searchInput,searchDivider,searchButton,searchIcon,searchTitle,suggestions,get nativeSearchClicks(){return nativeSearchClicks;},nativeSearchClick,noticeAction,noticePanel,noticeGroup,noticeInner,noticeList,noticeTypeList,noticeIcon,get noticeClicks(){return noticeClicks;},portal,portalInner,popup,avatar,avatarTrigger,avatarImg,userMenu,userMenuIcon,rightmost,divider,pinShell,pinTrigger,controlShell,controls,originalNodes,hiddenEntries,mountExtra};
 }
 
+function assertHiddenEntries(f){
+  for(const {node} of f.hiddenEntries){
+    assert.equal(node.getAttribute('data-douyin-sidebar-layout-hidden'),'true','hide the native node in place: '+nodeName(node));
+    assert.equal(node.isConnected,true,'hidden native node remains in the document');
+    assert.equal(f.win.getComputedStyle(node).display,'none','CSS hidden marker makes the native node invisible');
+    assert.deepEqual(node.getBoundingClientRect(),{left:0,top:0,right:0,bottom:0,width:0,height:0,x:0,y:0},'CSS hidden marker removes native geometry');
+  }
+  const style=f.doc.getElementById('douyin-sidebar-layout-style');
+  assert.ok(style&&/\[data-douyin-sidebar-layout-hidden="true"\]\s*\{\s*display\s*:\s*none\s*!important\s*;?\s*\}/.test(style.textContent),'owned CSS hides marked native entries with !important');
+  assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="recharge"]'),null,'recharge is not a dock action');
+}
+function assertSearchAndHeader(f,api){
+  assert.equal(f.doc.getElementById('douyin-header'),f.header);
+  assert.equal(f.header.style.getPropertyValue('height'),'0','native Douyin header is collapsed to zero height');
+  assert.equal(f.header.style.getPropertyValue('overflow'),'visible','fixed native actions remain unclipped');
+  assert.equal(f.right.style.getPropertyValue('padding-top'),'0','remove original 56px content offset');
+  assert.equal(f.searchRoot.className,'ov6B8lHR');
+  assert.equal(f.searchRoot.getAttribute('data-douyin-sidebar-layout-action'),'search');
+  assert.equal(f.doc.querySelector('[data-e2e="searchbar-input"]'),f.searchInput);
+  assert.equal(f.doc.querySelector('[data-e2e="searchbar-button"]'),f.searchButton);
+  assert.equal(f.searchBar.children[0],f.searchFrame);assert.equal(f.searchBar.children[1],f.searchDivider);assert.equal(f.searchBar.children[2],f.searchButton);
+  assert.equal(f.searchButton.children[0],f.searchIcon);assert.equal(f.searchButton.children[1],f.searchTitle);
+  assert.ok(f.searchRoot.getBoundingClientRect().left>=f.avatar.getBoundingClientRect().left,'search action is placed at/after the avatar in the dock ordering');
+  assert.equal(f.searchTitle.style.getPropertyValue('display'),'none','collapsed native search button keeps its SVG icon, not the text label');
+  assert.equal(f.searchIcon.style.getPropertyValue('display'),'','the original native magnifier remains visible');
+}
+function assertNoticePanel(f){
+  assert.equal(f.noticePanel.className,'h4SyTldT');
+  assert.equal(f.noticePanel.id,'','notification panel has no id');
+  assert.equal(f.noticePanel.getAttribute('aria-label'),null,'notification panel has no synthetic accessible-name attribute');
+  assert.equal(f.noticePanel.parentElement,f.noticeAction.root,'notification menu remains embedded inside its native root');
+  assert.equal(f.noticeGroup.parentElement,f.noticePanel);
+  assert.equal(f.noticeInner.parentElement,f.noticeGroup);
+  assert.equal(f.noticeList.parentElement,f.noticeInner);
+  assert.equal(f.noticeList.getAttribute('data-e2e'),'listDlgTest-container');
+  assert.equal(f.noticeTypeList.id,'noticeTypeList');
+  assert.equal(f.noticeIcon.parentElement,f.noticeTypeList);
+  const originalIcon=f.originalNodes.find(record=>record.node===f.noticeIcon);
+  assert.deepEqual(inlineStyles(f.noticeIcon),originalIcon.styles,'native 18px notification-menu icon is not normalized');
+  const panel=f.noticePanel.getBoundingClientRect(),entry=f.noticeAction.root.getBoundingClientRect();
+  assert.ok(panel.left>=entry.right+8,'embedded notification panel opens to the right of its dock entry');
+}
 function assertControls(f){
   for(const control of f.controls){
     assert.equal(control.span.tagName,'SPAN','native data-e2e control marker remains a span');
@@ -252,7 +335,7 @@ function assertControls(f){
   assert.equal(f.divider.getAttribute('data-douyin-sidebar-layout-action'),null,'do not mistake the native divider for a control');
 }
 function assertActionMetrics(f){
-  for(const action of f.actions.filter(action=>action.root.isConnected)){
+  for(const action of f.actions.filter(action=>action.label!=='充钻石'&&action.root.isConnected)){
     const label=action.root.querySelector('[data-douyin-sidebar-layout-label]');
     assert.ok(label,'migrated '+action.label+' has a label');
     assert.equal(label.style.getPropertyValue('font-size'),'16px');
@@ -260,13 +343,28 @@ function assertActionMetrics(f){
     assert.equal(action.icon.style.getPropertyValue('width'),'24px');
     assert.equal(action.icon.style.getPropertyValue('height'),'24px');
   }
+  const search=f.doc.querySelector('[data-douyin-sidebar-layout-action="search"]');
+  assert.equal(search,f.searchRoot,'migrate the existing .ov6B8lHR search root');
+  assert.equal(search.parentElement,f.searchShell,'keep the native search root in its original parent tree');
+  assert.equal(f.searchInput.parentElement,f.searchFrame,'preserve the native search input hierarchy');
+  assert.equal(f.searchButton.parentElement,f.searchBar,'preserve the native search button hierarchy');
+  assert.equal(f.searchButton.querySelector('svg'),f.searchIcon);
+  assert.equal(f.searchButton.querySelector('.btn-title'),f.searchTitle);
+  assert.equal(f.searchInput.getAttribute('placeholder'),'搜索');
+  assert.equal(f.searchIcon.style.getPropertyValue('width'),'24px');
+  assert.equal(f.searchIcon.style.getPropertyValue('height'),'24px');
+  assert.equal(f.searchRoot.querySelector('.mahkhHpk'),f.suggestions);
+  assert.equal(f.suggestions.style.getPropertyValue('width'),'420px','native oversized suggestions are clamped to 420px');
+  assert.equal(f.suggestions.style.getPropertyValue('max-width'),'420px');
+  assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="recharge"]'),null,'recharge is hidden, not counted as an action');
   assert.equal(f.avatarTrigger.querySelector('[data-douyin-sidebar-layout-label]').style.getPropertyValue('font-size'),'16px');
   assert.equal(f.avatarImg.style.getPropertyValue('width'),'24px');
   assert.equal(f.avatarImg.style.getPropertyValue('height'),'24px');
   const dock=f.doc.getElementById('douyin-sidebar-layout-action-dock');
   assert.equal(dock.style.getPropertyValue('pointer-events'),'none','empty dock surface must not intercept native mouse input');
   assert.equal(dock.children[0].style.getPropertyValue('pointer-events'),'none');
-  assert.ok(f.actions.filter(action=>action.root.isConnected).every(action=>!dock.contains(action.root)),'native action listeners remain outside the inert dock');
+  assert.ok(f.actions.filter(action=>action.label!=='充钻石'&&action.root.isConnected).every(action=>!dock.contains(action.root)),'native action listeners remain outside the inert dock');
+  assert.ok(!dock.contains(f.searchRoot),'native search stays outside the inert dock');
 }
 function assertCollapsedRail(f){
   assert.equal(f.footer.style.getPropertyValue('width'),'72px');
@@ -279,8 +377,11 @@ function assertCollapsedRail(f){
   assert.equal(new Set(f.footerItems.map(item=>item.getBoundingClientRect().top)).size,3,'collapsed footer entries form separate vertical rows');
   assert.equal(f.logo.style.getPropertyValue('opacity'),'0');
   assert.equal(f.logo.style.getPropertyValue('visibility'),'hidden','fixed native logo disappears in the collapsed rail');
-  for(const row of f.routeList.children)assert.equal(row.style.getPropertyValue('width'),'48px','collapsed route rows use the same 48px width');
-  for(const action of [...f.actions.filter(action=>action.root.isConnected),{root:f.avatar}])assert.equal(action.root.style.getPropertyValue('width'),'48px');
+  for(const row of f.routeList.children){
+    if(row.querySelector('[data-douyin-sidebar-layout-hidden="true"]'))continue;
+    assert.equal(row.style.getPropertyValue('width'),'48px','visible collapsed route rows use the same 48px width');
+  }
+  for(const action of [...f.actions.filter(action=>action.label!=='充钻石'&&action.root.isConnected),{root:f.avatar},{root:f.searchRoot}])assert.equal(action.root.style.getPropertyValue('width'),'48px');
   assertControls(f);
 }
 function assertNativeClicks(f){
@@ -298,7 +399,7 @@ function assertExpandedRouteStyles(f){
 function assertDockRowsClipped(f,dock){
   const dockBox=dock.getBoundingClientRect();
   let shown=0,partial=0;
-  for(const root of [...f.actions.map(action=>action.root),f.avatar]){
+  for(const root of [...f.actions.filter(action=>action.label!=='充钻石').map(action=>action.root),f.avatar,f.searchRoot]){
     const box=root.getBoundingClientRect();
     const contained=box.top>=dockBox.top&&box.bottom<=dockBox.bottom;
     const isShown=f.win.getComputedStyle(root).visibility!=='hidden';
@@ -328,6 +429,12 @@ function assertDestroyed(f,api,ownedLabels){
   assert.equal(f.doc.querySelectorAll('[data-douyin-sidebar-layout-label]').length,0,'destroy clears every native label marker and owned label');
   assert.ok(ownedLabels.every(label=>!label.isConnected),'destroy removes its avatar/window-control labels');
   assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),null);
+  for(const {node,attribute} of f.hiddenEntries){
+    assert.equal(node.getAttribute('data-douyin-sidebar-layout-hidden'),attribute,'destroy restores the original hidden-marker value');
+    assert.ok(node.getBoundingClientRect().width>0,'destroy restores native geometry for '+nodeName(node));
+  }
+  assert.equal(f.searchInput.getAttribute('placeholder'),'搜索你感兴趣的内容','destroy restores the original search placeholder');
+  assert.deepEqual(listeners(f.searchButton),[['click',[f.nativeSearchClick]]],'search retains its original submit handler');
   for(const original of f.originalNodes.filter(original=>original.node.isConnected)){
     assert.deepEqual(inlineStyles(original.node),original.styles,'restore original inline values and priorities on '+nodeName(original.node));
     assert.deepEqual(listeners(original.node),original.listeners,'restore original listeners on '+nodeName(original.node));
@@ -342,10 +449,19 @@ function assertDestroyed(f,api,ownedLabels){
   const f=buildFixture();
   const api=install(f.win,f.doc);
   assert.equal(typeof api.refresh,'function');
-  assert.equal(api.version,'1.2.0');
+  assert.equal(api.version,'1.3.0');
   assert.equal(f.win.requestAnimationFrame,undefined,'this fixture deliberately exercises immediate no-rAF spring settlement');
+  assertHiddenEntries(f);assertSearchAndHeader(f,api);assertNoticePanel(f);
   assert.equal(f.doc.querySelectorAll('[data-douyin-sidebar-layout-action]').length,10);
   assertControls(f);assertActionMetrics(f);assertNativeClicks(f);
+  assert.equal(f.noticePanel.getAttribute('data-douyin-sidebar-layout-action'),null,'notification menu is not migrated away from its native subtree');
+  click(f.noticeIcon);
+  assert.equal(f.noticeClicks,1,'notification menu keeps its native bubbling click behavior');
+  assert.equal(f.noticeIcon.parentElement,f.noticeTypeList,'notification submenu descendants retain their parent tree');
+  click(f.searchButton);
+  assert.equal(f.nativeSearchClicks,1,'expanded original search button continues to dispatch its native click');
+  assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),null,'native search submission leaves the initially expanded layout state untouched');
+  assertNoticePanel(f);
   const ownedLabels=[f.avatarTrigger,...f.controls.map(control=>control.root)].map(root=>root.querySelector('[data-douyin-sidebar-layout-label]'));
   assert.equal(new Set(ownedLabels).size,5);
   const firstFrame=f.doc._nodes.filter(node=>node.isConnected).map(node=>({node,styles:inlineStyles(node)}));
@@ -371,7 +487,15 @@ function assertDestroyed(f,api,ownedLabels){
   assert.equal(f.actions[3].root.style.getPropertyValue('width'),'48px');
   assert.equal(f.actions[3].trigger.style.getPropertyValue('display'),'flex');
   assert.equal(f.actions[3].trigger.querySelector('i').style.getPropertyValue('display'),'');
-  assertCollapsedRail(f);assertActionMetrics(f);assertNativeClicks(f);
+  assertCollapsedRail(f);assertActionMetrics(f);assertNativeClicks(f);assertSearchAndHeader(f,api);assertNoticePanel(f);
+  const focusBefore=f.searchInput._focusCount||0,submitBefore=f.nativeSearchClicks;
+  click(f.searchButton);
+  assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),'expanded','clicking the collapsed native search icon expands the rail');
+  assert.equal(f.nativeSearchClicks,submitBefore,'collapsed search click must not trigger native search submit');
+  f.win.flushTimeouts();
+  assert.equal(f.doc.activeElement,f.searchInput,'focus the original input after the expanded layout settles');
+  assert.ok((f.searchInput._focusCount||0)>focusBefore,'settled search transition performs a focus call');
+  click(toggle);assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),'collapsed');
   for(let i=0;i<3;i++)api.refresh();
   assertCollapsedRail(f);assertActionMetrics(f);
 
@@ -386,6 +510,12 @@ function assertDestroyed(f,api,ownedLabels){
   api.refresh();assert.equal(dock.scrollTop,50);assertDockRowsClipped(f,dock);
   dock.scrollTop=dock.scrollHeight; dock.dispatchEvent({type:'scroll'});
   assert.ok(Number(dock.scrollTop)>0);
+  assert.ok(f.noticeTypeList.scrollHeight>f.noticeTypeList.clientHeight,'notice panel fixture exposes a natively scrollable inner list');
+  const noticeDockScroll=dock.scrollTop;
+  const noticeWheel={type:'wheel',bubbles:true,deltaY:42,preventDefault(){this.defaultPrevented=true;}};
+  f.noticeIcon.dispatchEvent(noticeWheel);
+  assert.equal(dock.scrollTop,noticeDockScroll,'wheel inside native notification menu does not scroll the dock');
+  assert.equal(noticeWheel.defaultPrevented,undefined,'notification menu keeps its native wheel behavior');
   assert.equal(f.scroll.scrollTop,0,'action dock scroll does not move route list');
   const lastAction=f.actions[4].root;
   assert.ok(lastAction.style.getPropertyValue('top'));
@@ -455,20 +585,44 @@ function assertDestroyed(f,api,ownedLabels){
   assertDestroyed(f,api,ownedLabels);
 })();
 
+(function compressedHeaderLateToolbar(){
+  const f=buildFixture({deferToolbar:true});
+  const api=install(f.win,f.doc);
+  assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="search"]'),f.searchRoot,'search mounts and compresses the native header before the toolbar exists');
+  assert.equal(f.header.style.getPropertyValue('height'),'0');
+  for(const action of f.actions)assert.equal(action.root.getAttribute('data-douyin-sidebar-layout-action'),null,'toolbar actions are not discoverable before their group mounts');
+  assert.equal(f.avatar.getAttribute('data-douyin-sidebar-layout-action'),null);
+  f.group._box.top=-22;
+  f.avatarImg._box.top=-16;
+  assert.equal(f.group.getBoundingClientRect().top,-22,'late toolbar group uses the compressed-header negative top');
+  assert.equal(f.avatarImg.getBoundingClientRect().top,-16,'late avatar image uses the compressed-header negative top');
+  f.menu.appendChild(f.group);
+  api.refresh();
+  for(const [key,index] of [['wallpaper',1],['notifications',2],['messages',3],['upload',4]]){
+    assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="'+key+'"]'),f.actions[index].root,'late compressed toolbar detects '+key);
+  }
+  assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="avatar"]'),f.avatar,'late compressed toolbar detects avatar despite its negative image top');
+  assert.equal(f.doc.querySelectorAll('[data-douyin-sidebar-layout-action]').length,10,'late compressed toolbar produces all four actions, avatar, search, and four controls');
+  assertControls(f);assertActionMetrics(f);assertHiddenEntries(f);
+  const ownedLabels=[f.avatarTrigger,...f.controls.map(control=>control.root)].map(root=>root.querySelector('[data-douyin-sidebar-layout-label]'));
+  api.destroy();assertDestroyed(f,api,ownedLabels);
+})();
+
 (function coldStart(){
   const f=buildFixture({deferExtras:true});
   const api=install(f.win,f.doc);
   const ownedLabels=[f.avatarTrigger,...f.controls.map(control=>control.root)].map(root=>root.querySelector('[data-douyin-sidebar-layout-label]'));
-  assert.equal(f.actions[0].root.isConnected,false);assert.equal(f.actions[1].root.isConnected,false);
-  assert.equal(f.doc.querySelectorAll('[data-douyin-sidebar-layout-action]').length,8,'cold start initially has only notification/message/upload, avatar and four controls');
-  for(const action of f.actions.slice(2))assert.ok(action.root.getAttribute('data-douyin-sidebar-layout-action'));
+  assert.equal(f.actions[0].root.isConnected,true,'cold start retains the native recharge component');
+  assert.equal(f.actions[0].root.getAttribute('data-douyin-sidebar-layout-hidden'),'true');
+  assert.equal(f.actions[0].root.getAttribute('data-douyin-sidebar-layout-action'),null);
+  assert.equal(f.actions[1].root.isConnected,false,'wallpaper is the only deferred toolbar action');
+  assert.equal(f.doc.querySelectorAll('[data-douyin-sidebar-layout-action]').length,9,'cold start has four regular actions, search, avatar and four controls except deferred wallpaper');
+  for(const action of f.actions.slice(1))if(action.label!=='壁纸')assert.ok(action.root.getAttribute('data-douyin-sidebar-layout-action'));
   assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="recharge"]'),null);
   assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="wallpaper"]'),null);
   for(let i=0;i<3;i++)api.refresh();
   assertControls(f);assertActionMetrics(f);
-  f.mountExtra(0);
-  assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="recharge"]'),f.actions[0].root,'native recharge mounted after initial migration is discovered through the observer');
-  assert.equal(f.doc.querySelectorAll('[data-douyin-sidebar-layout-action]').length,9);
+  assertHiddenEntries(f);
   click(api.toggle);f.win.flushTimeouts();assertCollapsedRail(f);
   f.mountExtra(1);
   assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="wallpaper"]'),f.actions[1].root,'native wallpaper mounted during collapse is still migrated');
@@ -546,19 +700,20 @@ function assertDestroyed(f,api,ownedLabels){
     assert.equal(f.userMenu.getAttribute('data-douyin-sidebar-layout-action'),null);
     assert.equal(f.userMenu.querySelector('[data-douyin-sidebar-layout-label]'),null,'owned avatar label stays on the original trigger');
     const dock=f.doc.getElementById('douyin-sidebar-layout-action-dock'),beforeScroll=dock.scrollTop;
-    assert.ok(dock.scrollHeight>dock.clientHeight,'avatar popup wheel case exercises an overflowing action dock');
+    assert.ok(dock.scrollHeight>dock.clientHeight,'avatar popup wheel case exercises an overflowing action dock ('+dock.scrollHeight+' > '+dock.clientHeight+', spacer '+dock.children[0].style.getPropertyValue('height')+')');
     const wheel={type:'wheel',bubbles:true,deltaY:42,preventDefault(){this.defaultPrevented=true;}};
     f.userMenuIcon.dispatchEvent(wheel);
     assert.equal(wheel.defaultPrevented,undefined,'wheel inside native avatar menu retains native scrolling');
     assert.equal(dock.scrollTop,beforeScroll,'menu wheel does not scroll the action dock');
   }
+  f.win.innerHeight=590;api.refresh();
   assertMenuFrame();
   for(let i=0;i<3;i++){api.refresh();assertMenuFrame();}
-  f.win.innerHeight=590;api.refresh();assertMenuFrame();
+  api.refresh();assertMenuFrame();
   click(api.toggle);api.refresh();assertMenuFrame();
   api.destroy();assertDestroyed(f,api,ownedLabels);
   assert.deepEqual(inlineStyles(f.userMenu),nativeMenuStyles,'destroy restores internal popup position, transform, overflow and max-height');
   assert.deepEqual(inlineStyles(f.userMenuIcon),nativeIconStyles);
 })();
 
-console.log('sidebar smoke tests: PASS (native controls/footer/logo, late mount, metrics, lifecycle, popup/observer/wheel/action+route React remount, fractional scroll/badge, avatar menu)');
+console.log('sidebar smoke tests: PASS (native controls/footer/logo, late mount/compressed header, metrics, lifecycle, popup/observer/wheel/action+route React remount, fractional scroll/badge, avatar menu)');
