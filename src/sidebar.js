@@ -12,7 +12,7 @@
     win = win || window;
     doc = doc || document;
 
-    var VERSION = '1.1.1';
+    var VERSION = '1.2.0';
     var TOGGLE_ID = 'douyin-sidebar-layout-toggle';
     var STYLE_ID = 'douyin-sidebar-layout-style';
     var BODY_STATE = 'data-douyin-sidebar-layout';
@@ -59,6 +59,15 @@
     var actionDockScrollHandler = null;
     var dockLayout = null;
     var navLayoutParts = null;
+    var expandedWidth = 160;
+    var layoutWidth = null;
+    var spring = null;
+    var windowControls = [
+      { key: 'pin', label: '窗口置顶', selector: '[data-e2e="header-on-top"]', control: true },
+      { key: 'minimize', label: '最小化', selector: '[data-e2e="header-minimize"]', control: true },
+      { key: 'maximize', label: '最大化或还原', selector: '[data-e2e="header-maximize"]', control: true },
+      { key: 'close', label: '关闭窗口', selector: '[data-e2e="header-close"]', control: true }
+    ];
 
     if (!/^(?:www\.)?douyin\.com$/i.test(String(win.location && win.location.hostname || ''))) return null;
     if (!doc) return null;
@@ -77,6 +86,199 @@
       try { previousApi.destroy(); } catch (_) {}
     }
     originalBodyState = doc.body.getAttribute(BODY_STATE);
+
+    function createSidebarSpring(win, onFrame) {
+      if (typeof onFrame !== 'function') {
+        throw new TypeError('createSidebarSpring requires an onFrame function');
+      }
+
+      win = win || {};
+      var OMEGA = 18;
+      var POSITION_EPSILON = 0.05;
+      var VELOCITY_EPSILON = 0.5;
+      var MAX_STEP_SECONDS = 0.064;
+      var hasRaf = typeof win.requestAnimationFrame === 'function';
+      var width = null;
+      var target = null;
+      var velocity = 0;
+      var initialized = false;
+      var running = false;
+      var destroyed = false;
+      var rafId = null;
+      var lastTime = null;
+      var generation = 0;
+      var frameSerial = 0;
+      var pendingSerial = 0;
+      var media = null;
+      var mediaListenerMode = null;
+      var reducedMotion = false;
+
+      function finiteNumber(value) {
+        return typeof value === 'number' && isFinite(value);
+      }
+
+      function clock() {
+        if (win.performance && typeof win.performance.now === 'function') {
+          var time = win.performance.now();
+          if (finiteNumber(time)) return time;
+        }
+        return null;
+      }
+
+      function cancelFrame() {
+        generation += 1;
+        pendingSerial = 0;
+        if (rafId !== null && typeof win.cancelAnimationFrame === 'function') {
+          win.cancelAnimationFrame(rafId);
+        }
+        rafId = null;
+        lastTime = null;
+      }
+
+      function settle() {
+        cancelFrame();
+        width = target;
+        velocity = 0;
+        running = false;
+        onFrame(width, true);
+      }
+
+      function queueFrame() {
+        if (destroyed || !running || rafId !== null) return;
+        var queuedGeneration = generation;
+        var serial = ++frameSerial;
+        pendingSerial = serial;
+        rafId = win.requestAnimationFrame(function (timestamp) {
+          if (destroyed || queuedGeneration !== generation || serial !== pendingSerial) return;
+          rafId = null;
+          pendingSerial = 0;
+          step(timestamp);
+        });
+      }
+
+      function step(timestamp) {
+        if (destroyed || !running) return;
+        var time = finiteNumber(timestamp) ? timestamp : clock();
+        var dt = 0;
+        if (time !== null && lastTime !== null) {
+          dt = Math.max(0, Math.min(MAX_STEP_SECONDS, (time - lastTime) / 1000));
+        }
+        if (time !== null) lastTime = time;
+
+        // Exact critically damped solution; velocity is in pixels per second.
+        var distance = width - target;
+        var coefficient = velocity + OMEGA * distance;
+        var decay = Math.exp(-OMEGA * dt);
+        width = target + (distance + coefficient * dt) * decay;
+        velocity = (velocity - OMEGA * coefficient * dt) * decay;
+
+        var settled = Math.abs(width - target) < POSITION_EPSILON &&
+          Math.abs(velocity) < VELOCITY_EPSILON;
+        if (settled) {
+          width = target;
+          velocity = 0;
+          running = false;
+          lastTime = null;
+        }
+
+        // Mutate state before calling user code: callbacks may retarget or destroy.
+        // queueFrame's single-pending guard also handles a reentrant setTarget.
+        try {
+          onFrame(width, settled);
+        } finally {
+          queueFrame();
+        }
+      }
+
+      function setTarget(nextTarget, widthInitial) {
+        if (destroyed) return width;
+        if (!finiteNumber(nextTarget) ||
+            (typeof widthInitial !== 'undefined' && !finiteNumber(widthInitial))) {
+          throw new TypeError('Spring target and initial width must be finite numbers');
+        }
+        if (initialized && nextTarget === target) {
+          // Refresh may have attached new layout nodes even when the target is
+          // unchanged. Re-apply the current scalar without touching its momentum.
+          onFrame(width, !running);
+          return width;
+        }
+
+        if (!initialized) {
+          width = typeof widthInitial === 'undefined' ? nextTarget : widthInitial;
+          velocity = 0;
+          initialized = true;
+        }
+        target = nextTarget;
+
+        if (reducedMotion || !hasRaf ||
+            (Math.abs(width - target) < POSITION_EPSILON && Math.abs(velocity) < VELOCITY_EPSILON)) {
+          settle();
+          return width;
+        }
+
+        if (!running) {
+          running = true;
+          lastTime = clock();
+        }
+        queueFrame();
+        return width;
+      }
+
+      function stop() {
+        cancelFrame();
+        running = false;
+        velocity = 0;
+        // Holding the current position also prevents a later media change from
+        // reviving the old target after the caller has restored its own layout.
+        target = width;
+        return width;
+      }
+
+      function onMotionChange(event) {
+        if (destroyed) return;
+        var nextReduced = event && typeof event.matches === 'boolean' ? event.matches : !!media.matches;
+        if (nextReduced === reducedMotion) return;
+        reducedMotion = nextReduced;
+        if (reducedMotion && initialized && (running || width !== target)) settle();
+      }
+
+      if (typeof win.matchMedia === 'function') {
+        try {
+          media = win.matchMedia('(prefers-reduced-motion: reduce)');
+        } catch (error) {
+          media = null;
+        }
+        if (media) {
+          reducedMotion = !!media.matches;
+          if (typeof media.addEventListener === 'function') {
+            media.addEventListener('change', onMotionChange);
+            mediaListenerMode = 'event';
+          } else if (typeof media.addListener === 'function') {
+            media.addListener(onMotionChange);
+            mediaListenerMode = 'legacy';
+          }
+        }
+      }
+
+      return {
+        setTarget: setTarget,
+        stop: stop,
+        destroy: function () {
+          if (destroyed) return width;
+          destroyed = true;
+          stop();
+          if (mediaListenerMode === 'event' && typeof media.removeEventListener === 'function') {
+            media.removeEventListener('change', onMotionChange);
+          } else if (mediaListenerMode === 'legacy' && typeof media.removeListener === 'function') {
+            media.removeListener(onMotionChange);
+          }
+          mediaListenerMode = null;
+          return width;
+        },
+        current: function () { return width; }
+      };
+    }
+
 
     function normalizedText(element) {
       var value = '';
@@ -171,6 +373,7 @@
     function setImportant(element, name, value) {
       if (!element || !element.style) return;
       saveProperty(element, name);
+      if (element.style.getPropertyValue(name) === value && element.style.getPropertyPriority(name) === 'important') return;
       element.style.setProperty(name, value, 'important');
     }
 
@@ -201,19 +404,19 @@
     function findToolbarGroup() {
       var menu = null;
       try { menu = doc.getElementById('douyin-header-menuCt'); } catch (_) {}
-      if (!menu || !visible(menu)) return null;
+      if (!menu || !menu.isConnected) return null;
       var groups = [];
       try { groups = menu.querySelectorAll('.GLoxxgrP'); } catch (_) {}
       for (var i = 0; i < groups.length; i++) {
         var group = groups[i];
-        if (!visible(group) || group.closest && group.closest('.semi-portal')) continue;
+        if (!group.isConnected || group.closest && group.closest('.semi-portal')) continue;
         var box = rect(group);
         if (box.top < -8 || box.top > 100 || box.left < -4 || box.right > win.innerWidth + 4) continue;
         var mapped = 0;
         ACTIONS.forEach(function (action) {
           if (findActionComponent(group, action.label)) mapped++;
         });
-        if (mapped >= 3) return group;
+        if (mapped >= 1 || group.querySelector && group.querySelector('[data-e2e="header-close"]')) return group;
       }
       // Small test/compatibility fallback: some builds omit the hash-class group.
       var headers = [];
@@ -245,7 +448,8 @@
         var node = nodes[i];
         if (inPopupTree(node) || normalizedText(node) !== label) continue;
         var box = rect(node);
-        if (box.top < -8 || box.top > 110 || box.left < -4 || box.right > win.innerWidth + 4 || box.width < 1 || box.width > 150 || box.height < 1 || box.height > 90) continue;
+        var relocated = root.getAttribute && root.getAttribute(ROW_ATTRIBUTE);
+        if ((!relocated && (box.top < -8 || box.top > 110)) || box.left < -4 || box.right > win.innerWidth + 4 || box.width < 1 || box.width > 150 || box.height < 1 || box.height > 90) continue;
         var area = box.width * box.height;
         if (area < bestArea) { best = node; bestArea = area; }
       }
@@ -325,7 +529,8 @@
       actionDock.setAttribute('aria-label', '侧栏快捷入口，可滚动查看更多');
       actionDock.setAttribute('tabindex', '0');
       actionDock.style.setProperty('position', 'fixed', 'important');
-      actionDock.style.setProperty('z-index', '2147482990', 'important');
+      actionDock.style.setProperty('z-index', '500', 'important');
+      actionDock.style.setProperty('pointer-events', 'none', 'important');
       actionDock.style.setProperty('box-sizing', 'border-box', 'important');
       actionDock.style.setProperty('padding', '0', 'important');
       actionDock.style.setProperty('margin', '0', 'important');
@@ -409,6 +614,9 @@
           }
         }
       }
+      if (state.key === 'avatar') {
+        try { add(state.root.querySelector('.FYnN9uYV')); } catch (_) {}
+      }
       var fixed = [];
       try { fixed = state.root.querySelectorAll('[id]'); } catch (_) {}
       for (var q = 0; q < fixed.length; q++) {
@@ -433,15 +641,21 @@
 
     function syncActionPortals(state, shown) {
       if (!state || !state.root) return;
-      var triggerBox = rect(state.triggerRoot || state.root);
       var portals = actionPortalRoots(state);
       (state.portalRoots || []).forEach(function (portal) { if (portals.indexOf(portal) < 0 && portal && portal.isConnected) portals.push(portal); });
+      if (!portals.length) return;
+      var triggerBox = rect(state.triggerRoot || state.root);
       portals.forEach(function (portal) {
         if (!state.portalRoots) state.portalRoots = [];
         if (state.portalRoots.indexOf(portal) < 0) state.portalRoots.push(portal);
         // Keep child animation/translation intact and compensate on its outer
         // portal: Douyin 8.8.0 offsets the upload wrapper by -60% and 50px.
         setActionStyle(state, portal, 'position', 'fixed');
+        setActionStyle(state, portal, 'z-index', '2147483010');
+        if (state.key === 'avatar') {
+          setActionStyle(state, portal, 'max-height', Math.max(100, win.innerHeight - 16) + 'px');
+          setActionStyle(state, portal, 'overflow-y', 'auto');
+        }
         setActionStyle(state, portal, 'transform', 'none');
         var outerBox = rect(portal);
         var size = popupSize(portal);
@@ -469,12 +683,16 @@
       if (!actionDock || !dockLayout) return;
       var scrollTop = Number(actionDock.scrollTop) || 0;
       Object.keys(actionStates).forEach(function (key) {
+        if (!actionStates[key].control) applyActionFrame(actionStates[key], layoutWidth || dockLayout.width);
+      });
+      Object.keys(actionStates).forEach(function (key) {
         var state = actionStates[key];
         if (!state || !state.root || !state.root.isConnected) return;
+        if (state.control) return;
         var index = state.index || 0;
         var rowTop = dockLayout.top + index * dockLayout.stride - scrollTop;
-        var shown = index >= Math.floor((scrollTop + 1) / dockLayout.stride) && rowTop + 38 <= dockLayout.top + dockLayout.height + 1;
-        setActionStyle(state, state.root, 'top', Math.round(rowTop) + 'px');
+        var shown = rowTop >= dockLayout.top - 0.5 && rowTop + 40 <= dockLayout.top + dockLayout.height + 0.5;
+        setActionStyle(state, state.root, 'top', rowTop + 'px');
         if (shown) {
           restoreProperty(state.root, 'visibility');
           restoreProperty(state.root, 'pointer-events');
@@ -502,6 +720,7 @@
       state.interactionRoot = state.root;
       state.wheelHandler = function (event) {
         if (!actionDock || !event || (actionDock.scrollHeight <= actionDock.clientHeight + 1)) return;
+        if (event.target && (inPopupTree(event.target) || actionPortalRoots(state).some(function (portal) { return portal === event.target || portal.contains(event.target); }))) return;
         if (event.preventDefault) event.preventDefault();
         actionDock.scrollTop += event.deltaY || 42;
       };
@@ -553,30 +772,72 @@
           try { old.labelNode.setAttribute(LABEL_ATTRIBUTE, action.key); } catch (_) {}
         }
       }
-      var avatar = action.key === 'avatar';
-      var rowWidth = collapsed ? 40 : Math.max(112, Math.min(160, navBox.width - 16));
-      var width = avatar ? 40 : rowWidth;
-      var left = Math.round(dockLayout.left + (dockLayout.width - width) / 2);
-      var rowHeight = 38;
+      old.control = !!action.control;
+      old.controlIndex = action.controlIndex || 0;
+      old.key = action.key;
+      // Keep every React-owned node and its original event boundary in place.
+      // Normalize the complete path from the label/icon row to its outer root.
+      if (!old.labelNode && (action.control || action.key === 'avatar')) {
+        var label = doc.createElement('span');
+        label.textContent = action.label || '个人主页';
+        label.setAttribute(LABEL_ATTRIBUTE, action.key);
+        (old.triggerRoot || root).appendChild(label);
+        old.labelNode = label;
+        old.ownedLabel = label;
+      }
+      var current = old.labelNode && old.labelNode.parentElement || old.triggerRoot;
+      var depth = 0;
+      while (current && depth++ < 12) {
+        setActionStyle(old, current, 'display', 'flex');
+        setActionStyle(old, current, 'flex-direction', 'row');
+        setActionStyle(old, current, 'align-items', 'center');
+        setActionStyle(old, current, 'justify-content', 'flex-start');
+        setActionStyle(old, current, 'box-sizing', 'border-box');
+        setActionStyle(old, current, 'min-width', '0');
+        setActionStyle(old, current, 'margin', '0');
+        if (current !== root) {
+          setActionStyle(old, current, 'width', '100%');
+          setActionStyle(old, current, 'height', '40px');
+          setActionStyle(old, current, 'padding', '0');
+        }
+        if (current === root) break;
+        current = current.parentElement;
+      }
+      var icons = [];
+      try { icons = (old.labelNode && old.labelNode.parentElement || old.triggerRoot || root).querySelectorAll('svg, i, img'); } catch (_) {}
+      for (var v = 0; v < icons.length; v++) {
+        if (inPopupTree(icons[v])) continue;
+        var iconBox = rect(icons[v]);
+        if (iconBox.width > 48 || iconBox.height > 48) continue;
+        setActionStyle(old, icons[v], 'width', '24px');
+        setActionStyle(old, icons[v], 'height', '24px');
+        setActionStyle(old, icons[v], 'flex-shrink', '0');
+      }
+      if (old.labelNode) {
+        ['margin', 'padding'].forEach(function (p) { setActionStyle(old, old.labelNode, p, '0'); });
+        setActionStyle(old, old.labelNode, 'font-size', '16px');
+        setActionStyle(old, old.labelNode, 'color', 'rgba(255,255,255,.75)');
+        setActionStyle(old, old.labelNode, 'line-height', '24px');
+        setActionStyle(old, old.labelNode, 'white-space', 'nowrap');
+        setActionStyle(old, old.labelNode, 'overflow', 'hidden');
+        setActionStyle(old, old.labelNode, 'flex-shrink', '0');
+        // The icon slot must not stretch with its header-era flex wrappers.
+        var siblings = old.labelNode.parentElement && old.labelNode.parentElement.children || [];
+        for (var n = 0; n < siblings.length; n++) {
+          if (siblings[n] === old.labelNode || !hasNonTextVisual(siblings[n])) continue;
+          var siblingBox = rect(siblings[n]);
+          if (siblingBox.width > 80 || siblingBox.height > 60) continue;
+          setActionStyle(old, siblings[n], 'width', '24px');
+          setActionStyle(old, siblings[n], 'height', '24px');
+          setActionStyle(old, siblings[n], 'min-width', '24px');
+          setActionStyle(old, siblings[n], 'flex', '0 0 24px');
+        }
+      }
+      setActionStyle(old, root, '-webkit-app-region', 'no-drag');
       setActionStyle(old, root, 'position', 'fixed');
-      setActionStyle(old, root, 'top', Math.round(dockLayout.top + index * dockLayout.stride - actionDock.scrollTop) + 'px');
-      setActionStyle(old, root, 'left', left + 'px');
       setActionStyle(old, root, 'right', 'auto');
       setActionStyle(old, root, 'bottom', 'auto');
       setActionStyle(old, root, 'z-index', '2147483000');
-      setActionStyle(old, root, 'box-sizing', 'border-box');
-      setActionStyle(old, root, 'display', avatar ? 'block' : 'flex');
-      setActionStyle(old, root, 'flex-direction', 'row');
-      setActionStyle(old, root, 'align-items', 'center');
-      setActionStyle(old, root, 'justify-content', avatar || collapsed ? 'center' : 'flex-start');
-      setActionStyle(old, root, 'gap', collapsed || avatar ? '0' : '8px');
-      setActionStyle(old, root, 'width', width + 'px');
-      setActionStyle(old, root, 'min-width', width + 'px');
-      setActionStyle(old, root, 'max-width', width + 'px');
-      setActionStyle(old, root, 'height', rowHeight + 'px');
-      setActionStyle(old, root, 'min-height', rowHeight + 'px');
-      setActionStyle(old, root, 'padding', collapsed || avatar ? '0' : '0 8px');
-      setActionStyle(old, root, 'margin', '0');
       setActionStyle(old, root, 'border', '0');
       setActionStyle(old, root, 'border-radius', '8px');
       setActionStyle(old, root, 'background', 'transparent');
@@ -584,38 +845,66 @@
       setActionStyle(old, root, 'overflow', 'visible');
       setActionStyle(old, root, 'cursor', 'pointer');
       setActionStyle(old, root, 'text-align', 'left');
-      if (!avatar && old.triggerRoot && old.triggerRoot !== root) {
-        var trigger = old.triggerRoot;
-        setActionStyle(old, trigger, 'display', 'flex');
-        setActionStyle(old, trigger, 'flex-direction', 'row');
-        setActionStyle(old, trigger, 'align-items', 'center');
-        setActionStyle(old, trigger, 'justify-content', collapsed ? 'center' : 'flex-start');
-        setActionStyle(old, trigger, 'gap', collapsed ? '0' : '8px');
-        setActionStyle(old, trigger, 'width', collapsed ? '40px' : '100%');
-        setActionStyle(old, trigger, 'min-width', '0');
-        setActionStyle(old, trigger, 'max-width', '100%');
-        setActionStyle(old, trigger, 'height', rowHeight + 'px');
-        setActionStyle(old, trigger, 'box-sizing', 'border-box');
-        var wrapper = trigger.parentElement;
-        var depth = 0;
-        while (wrapper && wrapper !== root && depth++ < 5) {
-          if (!inPopupTree(wrapper)) {
-            setActionStyle(old, wrapper, 'width', '100%');
-            setActionStyle(old, wrapper, 'min-width', '0');
-            setActionStyle(old, wrapper, 'box-sizing', 'border-box');
-            setActionStyle(old, wrapper, 'display', 'flex');
-            setActionStyle(old, wrapper, 'align-items', 'center');
-            setActionStyle(old, wrapper, 'flex', '1 1 auto');
-          }
-          wrapper = wrapper.parentElement;
-        }
-        if (collapsed && old.labelNode) setActionStyle(old, old.labelNode, 'display', 'none');
-        else if (old.labelNode) restoreProperty(old.labelNode, 'display');
-      } else if (old.labelNode && collapsed) {
-        setActionStyle(old, old.labelNode, 'display', 'none');
-      }
+      setActionStyle(old, root, 'transition-property', 'none');
       attachActionInteraction(old);
-      syncActionPortals(old, true);
+      applyActionFrame(old, layoutWidth || navBox.width);
+    }
+
+    function collapseProgress(width) {
+      return Math.max(0, Math.min(1, (expandedWidth - width) / Math.max(1, expandedWidth - 72)));
+    }
+
+    function mix(a, b, p) { return a + (b - a) * p; }
+
+    function applyActionFrame(state, width) {
+      if (!state || !state.root || !dockLayout) return;
+      var p = collapseProgress(width);
+      var control = state.control;
+      var rowWidth = control ? mix(32, 28, p) : mix(expandedWidth - 32, 48, p);
+      var left = dockLayout.left + (width - rowWidth) / 2;
+      var top = dockLayout.top + state.index * dockLayout.stride - (Number(actionDock.scrollTop) || 0);
+      if (control) {
+        var i = state.controlIndex;
+        left = dockLayout.left + mix(16 + i * 32, 6 + (i % 2) * 32, p);
+        top = mix(win.innerHeight - 40, win.innerHeight - 68 + Math.floor(i / 2) * 32, p);
+      }
+      var root = state.root;
+      setActionStyle(state, root, 'left', left + 'px');
+      setActionStyle(state, root, 'top', top + 'px');
+      ['width', 'min-width', 'max-width'].forEach(function (name) { setActionStyle(state, root, name, rowWidth + 'px'); });
+      setActionStyle(state, root, 'height', (control ? mix(32, 28, p) : 40) + 'px');
+      setActionStyle(state, root, 'min-height', '0');
+      setActionStyle(state, root, 'padding', '0');
+      if (control) {
+        setActionStyle(state, root, 'justify-content', 'center');
+        if (state.labelNode) setActionStyle(state, state.labelNode, 'display', 'none');
+      } else if (state.labelNode) {
+        var parent = state.labelNode.parentElement;
+        setActionStyle(state, parent, 'gap', mix(12, 0, p) + 'px');
+        setActionStyle(state, parent, 'padding', '0 ' + mix(16, 12, p) + 'px');
+        setActionStyle(state, state.labelNode, 'display', 'block');
+        setActionStyle(state, state.labelNode, 'width', 'auto');
+        setActionStyle(state, state.labelNode, 'max-width', (80 * (1 - p)) + 'px');
+        setActionStyle(state, state.labelNode, 'opacity', String(Math.pow(1 - p, 2)));
+      }
+      var badges = [];
+      try { if (!control && state.key !== 'avatar') badges = root.querySelectorAll('.semi-badge, .zMTV2bxK'); } catch (_) {}
+      for (var b = 0; b < badges.length; b++) {
+        if (inPopupTree(badges[b]) || badges[b].closest && badges[b].closest('#pushListBoxId, .FYnN9uYV')) continue;
+        setActionStyle(state, badges[b], 'position', 'fixed');
+        setActionStyle(state, badges[b], 'left', (left + mix(16, 12, p) + 20) + 'px');
+        setActionStyle(state, badges[b], 'top', (top + 4) + 'px');
+        setActionStyle(state, badges[b], 'right', 'auto');
+        setActionStyle(state, badges[b], 'bottom', 'auto');
+        setActionStyle(state, badges[b], 'transform', 'none');
+        var dots = badges[b].children || [];
+        for (var d = 0; d < dots.length; d++) {
+          setActionStyle(state, dots[d], 'left', '0');
+          setActionStyle(state, dots[d], 'right', 'auto');
+          setActionStyle(state, dots[d], 'top', '0');
+          setActionStyle(state, dots[d], 'transform', 'none');
+        }
+      }
     }
 
     function restoreAction(old) {
@@ -623,6 +912,7 @@
       var root = old.root;
       if (old.interactionRoot && old.wheelHandler) old.interactionRoot.removeEventListener('wheel', old.wheelHandler, false);
       if (old.interactionRoot && old.focusHandler) old.interactionRoot.removeEventListener('focusin', old.focusHandler, false);
+      if (old.ownedLabel && old.ownedLabel.parentElement) old.ownedLabel.parentElement.removeChild(old.ownedLabel);
       restoreOwnedStyles(old);
       if (old.labelNode) {
         restoreProperty(old.labelNode, 'display');
@@ -717,110 +1007,148 @@
     function updateNavigation(root, routeItems, collapsed) {
       if (!navStyle || navStyle.root !== root) {
         if (navStyle) restoreNavigation(navStyle);
-        navStyle = { root: root, elements: [], routeItems: [], titleItems: [], shell: null, routeList: null, scrollRoot: null };
+        expandedWidth = Math.max(120, Math.min(240, rect(root).width || 160));
+        layoutWidth = expandedWidth;
+        navStyle = { root: root, elements: [], routeItems: [], titleItems: [], shell: null, routeList: null, scrollRoot: null, widthNodes: [], rows: [], logos: [], footer: null, footerItems: [] };
       }
       activeNav = root;
-      var routeList = findRouteList(root, routeItems);
-      var scrollRoot = findRouteScrollRoot(routeList, root);
-      navStyle.routeList = routeList;
-      navStyle.scrollRoot = scrollRoot;
-      var oldLabels = hiddenRouteLabels.slice();
-      oldLabels.forEach(function (record) {
-        try { record.node.removeAttribute(LABEL_ATTRIBUTE); } catch (_) {}
-        restoreProperty(record.node, 'display');
-        try { delete record.node.__douyinSidebarStyle; } catch (_) {}
-      });
-      hiddenRouteLabels = [];
-      if (!collapsed) {
-        restoreNavigation(navStyle);
-        navStyle.routeList = routeList;
-        navStyle.scrollRoot = scrollRoot;
-        return;
-      }
-
-      var shell = null;
+      navStyle.routeList = findRouteList(root, routeItems);
+      navStyle.scrollRoot = findRouteScrollRoot(navStyle.routeList, root);
+      navStyle.rows = navStyle.rows.filter(function (row) { return row.item.isConnected; });
+      navStyle.widthNodes = navStyle.widthNodes.filter(function (node) { return node.isConnected; });
       var current = root.parentElement;
       var depth = 0;
       while (current && current !== doc.body && depth++ < 6) {
-        var name = String(current.className || '');
-        if (/header-ui/.test(name)) { shell = current; break; }
+        if (/header-ui/.test(String(current.className || ''))) { navStyle.shell = current; break; }
         current = current.parentElement;
       }
-      navStyle.shell = shell;
-      ['width', 'min-width', 'max-width', 'flex-basis'].forEach(function (property) {
-        setNavigationStyle(navStyle, root, property, '72px');
-      });
-      // Set flex longhands independently. A flex shorthand also rewrites
-      // flex-basis before its original inline value can be saved for restore.
-      setNavigationStyle(navStyle, root, 'flex-grow', '0');
-      setNavigationStyle(navStyle, root, 'flex-shrink', '0');
-      if (shell) {
-        ['--navigation-width', '--navigation-expend-width'].forEach(function (property) {
-          if (shell.style) setNavigationStyle(navStyle, shell, property, '72px');
-        });
-      }
-
-      // Shrink only the narrow ancestors that actually contain the route list.
-      current = routeList;
+      current = navStyle.routeList;
       depth = 0;
       while (current && depth++ < 12) {
         var box = rect(current);
-        if (box.left >= -4 && box.left < 40 && box.width >= 64 && box.width <= 360 && box.height >= Math.max(80, win.innerHeight * 0.20)) {
-          ['width', 'min-width', 'max-width', 'flex-basis'].forEach(function (property) {
-            setNavigationStyle(navStyle, current, property, '72px');
-          });
-          setNavigationStyle(navStyle, current, 'flex-grow', '0');
-          setNavigationStyle(navStyle, current, 'flex-shrink', '0');
-          setNavigationStyle(navStyle, current, 'box-sizing', 'border-box');
-          setNavigationStyle(navStyle, current, 'overflow-x', 'hidden');
-        }
+        if (box.left < 40 && box.width >= 64 && box.width <= 360 && navStyle.widthNodes.indexOf(current) < 0) navStyle.widthNodes.push(current);
         if (current === root) break;
         current = current.parentElement;
       }
-
+      if (navStyle.widthNodes.indexOf(root) < 0) navStyle.widthNodes.push(root);
+      // Include fixed rail shells, including native footer, rather than clipping them.
+      var descendants = [];
+      try { descendants = root.querySelectorAll('div, a'); } catch (_) {}
+      for (var n = 0; n < descendants.length; n++) {
+        var element = descendants[n];
+        var r = rect(element);
+        var css = win.getComputedStyle(element);
+        if (css.position === 'fixed' && r.left < 40 && r.width >= 120 && r.width <= 240 && r.height > 100 && navStyle.widthNodes.indexOf(element) < 0) navStyle.widthNodes.push(element);
+        if (css.position === 'fixed' && r.top < 8 && r.height >= 40 && r.height <= 100 && navStyle.logos.indexOf(element) < 0) navStyle.logos.push(element);
+      }
       routeItems.forEach(function (item) {
+        var existing = null;
+        navStyle.rows.some(function (row) { if (row.item === item) { existing = row; return true; } return false; });
+        var anchor = item.tagName === 'A' ? item : item.querySelector('a');
+        var children = anchor ? Array.prototype.slice.call(anchor.children) : [];
+        if (existing && existing.anchor === anchor && existing.children.length === children.length && existing.children.every(function (child, i) { return child.node === children[i]; })) return;
         var route = routeForElement(item);
-        if (!route) return;
-        if (!item.__douyinSidebarTitleAdded && !item.getAttribute('title')) {
-          try { item.setAttribute('title', route.label); item.__douyinSidebarTitleAdded = true; navStyle.titleItems.push(item); } catch (_) {}
-        }
+        var row = { item: item, nodes: [], anchor: null, children: [] };
         var itemBox = rect(item);
-        var row = item;
-        var rowDepth = 0;
-        while (row && row !== routeList && rowDepth++ < 7) {
-          var rowBox = rect(row);
-          if (rowBox.width >= 60 && rowBox.height >= 20 && rowBox.height <= 60 && Math.abs(rowBox.top - itemBox.top) < 2 && Math.abs(rowBox.bottom - itemBox.bottom) < 2) {
-            ['width', 'min-width', 'max-width'].forEach(function (property) { setNavigationStyle(navStyle, row, property, '48px'); });
-            setNavigationStyle(navStyle, row, 'height', '40px');
-            setNavigationStyle(navStyle, row, 'min-height', '40px');
-            setNavigationStyle(navStyle, row, 'box-sizing', 'border-box');
-            setNavigationStyle(navStyle, row, 'display', 'flex');
-            setNavigationStyle(navStyle, row, 'align-items', 'center');
-            setNavigationStyle(navStyle, row, 'justify-content', 'center');
-            setNavigationStyle(navStyle, row, 'margin-left', 'auto');
-            setNavigationStyle(navStyle, row, 'margin-right', 'auto');
-            setNavigationStyle(navStyle, row, 'padding-left', '0');
-            setNavigationStyle(navStyle, row, 'padding-right', '0');
-            setNavigationStyle(navStyle, row, 'flex-shrink', '0');
-          }
-          row = row.parentElement;
+        current = anchor || item;
+        depth = 0;
+        while (current && current !== navStyle.routeList && depth++ < 8) {
+          var r = rect(current);
+          if (r.height >= 20 && r.height <= 60 && Math.abs(r.top - itemBox.top) < 3) row.nodes.push(current);
+          current = current.parentElement;
+        }
+        row.anchor = anchor;
+        if (anchor) row.children = children.map(function (child) {
+          var prior = existing && existing.children.filter(function (record) { return record.node === child; })[0];
+          return { node: child, width: prior ? prior.width : Math.max(Number(child.scrollWidth) || 0, rect(child).width) };
+        });
+        if (route && !item.getAttribute('title')) { item.setAttribute('title', route.label); item.__douyinSidebarTitleAdded = true; navStyle.titleItems.push(item); }
+        if (existing) navStyle.rows[navStyle.rows.indexOf(existing)] = row;
+        else navStyle.rows.push(row);
+      });
+      try {
+        navStyle.footer = doc.getElementById('panel-menu');
+        if (navStyle.footer) navStyle.footerItems = Array.prototype.slice.call(navStyle.footer.querySelectorAll('.XXWRlaaY, .FErLRYP4'));
+      } catch (_) {}
+    }
+
+    function applyNavigationFrame(width) {
+      if (!navStyle) return;
+      var p = collapseProgress(width);
+      navStyle.widthNodes.forEach(function (element) {
+        ['width', 'min-width', 'max-width', 'flex-basis'].forEach(function (property) { setNavigationStyle(navStyle, element, property, width + 'px'); });
+        setNavigationStyle(navStyle, element, 'flex-grow', '0');
+        setNavigationStyle(navStyle, element, 'flex-shrink', '0');
+        setNavigationStyle(navStyle, element, 'box-sizing', 'border-box');
+        setNavigationStyle(navStyle, element, 'transition-property', 'none');
+        if (p === 0) ['width', 'min-width', 'max-width', 'flex-basis', 'flex-grow', 'flex-shrink', 'box-sizing', 'transition-property'].forEach(function (property) { restoreProperty(element, property); });
+      });
+      if (navStyle.shell) ['--navigation-width', '--navigation-expend-width'].forEach(function (property) { setNavigationStyle(navStyle, navStyle.shell, property, width + 'px'); if (p === 0) restoreProperty(navStyle.shell, property); });
+      navStyle.rows.forEach(function (row) {
+        if (p === 0) {
+          row.nodes.concat(row.children.map(function (child) { return child.node; })).forEach(function (element) {
+            Object.keys(element.__douyinSidebarStyle || {}).forEach(function (property) { restoreProperty(element, property); });
+          });
+          return;
+        }
+        row.nodes.forEach(function (element) {
+          ['width', 'min-width', 'max-width'].forEach(function (property) { setNavigationStyle(navStyle, element, property, mix(expandedWidth - 32, 48, p) + 'px'); });
+          setNavigationStyle(navStyle, element, 'margin-left', 'auto');
+          setNavigationStyle(navStyle, element, 'margin-right', 'auto');
+          setNavigationStyle(navStyle, element, 'box-sizing', 'border-box');
+          setNavigationStyle(navStyle, element, 'transition-property', 'none');
+        });
+        if (row.anchor) {
+          setNavigationStyle(navStyle, row.anchor, 'padding-left', mix(16, 12, p) + 'px');
+          setNavigationStyle(navStyle, row.anchor, 'padding-right', '0');
+          row.children.forEach(function (child, i) {
+            var w = i === 0 ? mix(child.width || 36, 24, p) : child.width * (1 - p);
+            setNavigationStyle(navStyle, child.node, 'width', w + 'px');
+            setNavigationStyle(navStyle, child.node, 'min-width', w + 'px');
+            setNavigationStyle(navStyle, child.node, 'max-width', w + 'px');
+            setNavigationStyle(navStyle, child.node, 'flex-shrink', '0');
+            if (i > 0) {
+              setNavigationStyle(navStyle, child.node, 'opacity', String(Math.pow(1 - p, 2)));
+              setNavigationStyle(navStyle, child.node, 'overflow', 'hidden');
+              setNavigationStyle(navStyle, child.node, 'margin-left', '0');
+              setNavigationStyle(navStyle, child.node, 'margin-right', '0');
+            }
+          });
         }
       });
-
-      var all = [];
-      try { all = root.querySelectorAll('span, div, p'); } catch (_) {}
-      for (var i = 0; i < all.length; i++) {
-        var node = all[i];
-        if (ROUTE_LABELS.indexOf(normalizedText(node)) < 0 || (node.children && node.children.length > 0)) continue;
-        if (routeForElement(node) || (node.getAttribute && node.getAttribute(LABEL_ATTRIBUTE))) continue;
-        if (hasNonTextVisual(node)) continue;
-        var labelBox = rect(node);
-        if (labelBox.width > 120 || labelBox.height > 32) continue;
-        try { node.setAttribute(LABEL_ATTRIBUTE, 'navigation'); } catch (_) {}
-        saveProperty(node, 'display');
-        node.style.setProperty('display', 'none', 'important');
-        hiddenRouteLabels.push({ node: node });
+      navStyle.logos.forEach(function (element) {
+        if (p === 0) { restoreProperty(element, 'opacity'); restoreProperty(element, 'visibility'); return; }
+        setNavigationStyle(navStyle, element, 'opacity', String(1 - p));
+        if (p > .98) setNavigationStyle(navStyle, element, 'visibility', 'hidden');
+        else restoreProperty(element, 'visibility');
+      });
+      if (navStyle.footer && navStyle.footerItems.length) {
+        var footer = navStyle.footer;
+        setNavigationStyle(navStyle, footer, 'width', width + 'px');
+        setNavigationStyle(navStyle, footer, 'height', mix(48, 112, p) + 'px');
+        setNavigationStyle(navStyle, footer, 'bottom', mix(44, 76, p) + 'px');
+        setNavigationStyle(navStyle, footer, 'padding', '0');
+        navStyle.footerItems.forEach(function (element, i) {
+          setNavigationStyle(navStyle, element, 'position', 'fixed');
+          setNavigationStyle(navStyle, element, 'left', mix(24 + i * 40, 20, p) + 'px');
+          setNavigationStyle(navStyle, element, 'top', mix(win.innerHeight - 84, win.innerHeight - 180 + i * 36, p) + 'px');
+          setNavigationStyle(navStyle, element, 'margin', '0');
+        });
       }
+    }
+
+    function renderLayoutFrame(width) {
+      if (destroyed || !activeNav || !activeNav.isConnected) return;
+      layoutWidth = width;
+      applyNavigationFrame(width);
+      if (dockLayout && actionDock) {
+        dockLayout.width = width;
+        actionDock.style.setProperty('width', width + 'px', 'important');
+        Object.keys(actionStates).forEach(function (key) { if (actionStates[key].control) applyActionFrame(actionStates[key], width); });
+        syncActionPositions();
+        Object.keys(actionStates).forEach(function (key) { if (actionStates[key].control) syncActionPortals(actionStates[key], true); });
+      }
+      if (toggle) toggle.style.setProperty('left', (rect(activeNav).left + mix(expandedWidth - 42, 20, collapseProgress(width))) + 'px', 'important');
     }
 
     function restoreNavigation(state) {
@@ -842,6 +1170,8 @@
     }
 
     function suspendLayout() {
+      if (spring) spring.destroy();
+      spring = null;
       Object.keys(actionStates).forEach(function (key) { restoreAction(actionStates[key]); });
       actionStates = Object.create(null);
       hiddenRouteLabels.forEach(function (record) {
@@ -964,7 +1294,9 @@
         toggle.setAttribute('title', nextTitle);
         toggle.setAttribute('aria-label', nextTitle);
         toggle.setAttribute('aria-expanded', collapsed ? 'true' : 'false');
-        refresh();
+        if (spring) spring.setTarget(collapsed ? expandedWidth : 72, layoutWidth || expandedWidth);
+        else renderLayoutFrame(collapsed ? expandedWidth : 72);
+        scheduleRefresh();
       }, true);
       doc.body.appendChild(toggle);
       if (api) api.toggle = toggle;
@@ -986,7 +1318,7 @@
           'background-color:rgba(255,255,255,.09)!important;' +
         '}' +
         '#' + TOGGLE_ID + ':hover{background:rgba(66,67,82,.98)!important;}' +
-        'body[' + BODY_STATE + '="collapsed"] [' + LABEL_ATTRIBUTE + ']{display:none!important;}';
+        '[' + ROW_ATTRIBUTE + '="close"]:hover{background:rgba(220,45,65,.65)!important;}';
       (doc.head || doc.documentElement).appendChild(style);
     }
 
@@ -1021,7 +1353,17 @@
         ? { root: savedAvatar.root, triggerRoot: savedAvatar.triggerRoot, labelNode: null, observerRoot: savedAvatar.observerRoot, box: rect(savedAvatar.root) }
         : findAvatarAction(toolbarGroup);
       if (avatar) foundActions.push({ action: { key: 'avatar', label: '' }, found: avatar });
-      actionProbeComplete = ACTIONS.every(function (action) { return !!findActionComponent(toolbarGroup, action.label); });
+      actionProbeComplete = ACTIONS.every(function (action) { return foundActions.some(function (item) { return item.action.key === action.key; }); });
+      var foundControls = [];
+      windowControls.forEach(function (action, controlIndex) {
+        var old = actionStates[action.key];
+        var marker = null;
+        try { marker = doc.querySelector(action.selector); } catch (_) {}
+        if (!marker) return;
+        var controlRoot = action.key === 'pin' ? marker.parentElement : marker;
+        action.controlIndex = controlIndex;
+        foundControls.push({ action: action, found: { root: controlRoot, triggerRoot: controlRoot, observerRoot: toolbarGroup } });
+      });
       headerObserverRoots = [];
       foundActions.forEach(function (item) {
         var root = item.found.observerRoot;
@@ -1029,13 +1371,13 @@
       });
 
       ensureActionDock();
-      var bottom = Math.max(8, win.innerHeight - 12);
+      var bottom = Math.max(8, win.innerHeight - (navStyle.footerItems && navStyle.footerItems.length ? 196 : foundControls.length ? 84 : 12));
       var minRows = Math.min(3, Math.max(1, foundActions.length));
       var dockTop = Math.max(navBox.top + 96, Math.min(Math.max(navBottom + 14, navBox.top + 96), bottom - minRows * 42));
       dockTop = Math.max(8, Math.min(dockTop, bottom - 42));
       var visibleRows = Math.max(1, Math.min(foundActions.length || 1, Math.floor((bottom - dockTop) / 42)));
       var dockHeight = Math.max(38, visibleRows * 42);
-      var dockWidth = Math.max(48, Math.min(160, navBox.width));
+      var dockWidth = layoutWidth || navBox.width;
       var dockLeft = Math.round(navBox.left);
       dockLayout = { top: Math.round(dockTop), left: dockLeft, width: Math.round(dockWidth), height: Math.round(dockHeight), visibleRows: visibleRows, stride: 42 };
       actionDock.style.setProperty('left', dockLayout.left + 'px', 'important');
@@ -1049,7 +1391,14 @@
         moveAction(item.action, item.found, index, navBox, collapsed);
       });
 
-      var activeKeys = foundActions.map(function (item) { return item.action.key; });
+      foundControls.forEach(function (item, index) { moveAction(item.action, item.found, index, navBox, collapsed); });
+      if (foundControls.length) {
+        var controlsState = actionStates[foundControls[0].action.key];
+        var separator = null;
+        try { separator = doc.querySelector('#douyin-header-menuCt .eOTr980Y'); } catch (_) {}
+        if (separator) setActionStyle(controlsState, separator, 'display', 'none');
+      }
+      var activeKeys = foundActions.concat(foundControls).map(function (item) { return item.action.key; });
       Object.keys(actionStates).forEach(function (key) {
         if (activeKeys.indexOf(key) < 0) { restoreAction(actionStates[key]); delete actionStates[key]; }
       });
@@ -1067,6 +1416,8 @@
       button.style.setProperty('display', 'grid', 'important');
       installStyles();
       if (api) api.toggle = toggle;
+      if (!spring) spring = createSidebarSpring(win, renderLayoutFrame);
+      spring.setTarget(collapsed ? 72 : expandedWidth, layoutWidth || expandedWidth);
       rebindObserver();
       return { version: VERSION, collapsed: collapsed, routes: routeItems.length, actions: activeKeys, navigationWidth: Math.round(navBox.width) };
     }
@@ -1082,6 +1433,8 @@
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      if (spring) spring.destroy();
+      spring = null;
       if (observer) observer.disconnect();
       observer = null;
       observedRoots = [];
