@@ -7,12 +7,740 @@
 ;(function () {
   'use strict';
 
-  function installInPage(win, doc) {
+  function createPlayerMotion(win, doc) {
+    if (!win || !doc) throw new TypeError('createPlayerMotion requires win and doc');
+
+    var destroyed = false;
+    var timers = Object.create(null);
+    var animations = [];
+    var styleOwners = [];
+    var media = null;
+    var mediaListener = null;
+    var globalObserver = null;
+    var panelRecords = [];
+    var panelScanInitialized = false;
+    var controlsObserver = null;
+    var observedControls = null;
+    var selectedFeed = null;
+    var refreshQueued = false;
+    var panelRefreshQueued = false;
+    var replayingClose = false;
+    var pendingClose = null;
+    var pendingFlip = null;
+    var controls = null;
+    var player = null;
+    var controlsVisible = true;
+    var pointerHeld = false;
+    var bottomHovered = false;
+    var keyboardMode = false;
+    var idleDeadline = 2600;
+    var reduced = false;
+
+    function now() {
+      return win.performance && typeof win.performance.now === 'function' ? win.performance.now() : 0;
+    }
+    function setTimer(name, callback, delay) {
+      clearTimer(name);
+      timers[name] = win.setTimeout(function () {
+        timers[name] = null;
+        if (!destroyed) callback();
+      }, delay);
+    }
+    function clearTimer(name) {
+      if (timers[name] !== null && timers[name] !== undefined) {
+        win.clearTimeout(timers[name]);
+        timers[name] = null;
+      }
+    }
+    function computed(node) {
+      try { return win.getComputedStyle ? win.getComputedStyle(node) : node.style; }
+      catch (_) { return node.style; }
+    }
+    function rect(node) {
+      try { return node && node.getBoundingClientRect ? node.getBoundingClientRect() : null; }
+      catch (_) { return null; }
+    }
+    function hasClass(node, name) {
+      var value = node && (typeof node.className === 'string' ? node.className : node.getAttribute && node.getAttribute('class')) || '';
+      return (' ' + String(value).replace(/\s+/g, ' ') + ' ').indexOf(' ' + name + ' ') !== -1;
+    }
+    function closest(node, selector) {
+      if (!node) return null;
+      if (typeof node.closest === 'function') {
+        try { return node.closest(selector); } catch (_) {}
+      }
+      for (var current = node; current; current = current.parentElement || current.parentNode) {
+        if (current.matches && current.matches(selector)) return current;
+      }
+      return null;
+    }
+    function connected(node) {
+      if (!node) return false;
+      if (typeof node.isConnected === 'boolean') return node.isConnected;
+      return !!(doc.documentElement && doc.documentElement.contains(node));
+    }
+    function visible(node) {
+      if (!node || !connected(node)) return false;
+      var style = computed(node);
+      var bounds = rect(node);
+      return !!bounds && style.display !== 'none' && style.visibility !== 'hidden' &&
+        node.getAttribute('aria-hidden') !== 'true' && bounds.width > 0 && bounds.height > 0;
+    }
+    function query(root, selector) {
+      if (!root || !root.querySelector) return null;
+      try { return root.querySelector(selector); } catch (_) { return null; }
+    }
+    function cancelAnimation(node) {
+      for (var i = animations.length - 1; i >= 0; i -= 1) {
+        if (animations[i].node === node) {
+          try { animations[i].animation.cancel(); } catch (_) {}
+          animations.splice(i, 1);
+        }
+      }
+    }
+    function cancelAnimationsWithin(root) {
+      for (var i = animations.length - 1; i >= 0; i -= 1) {
+        var node = animations[i].node;
+        if (node === root || root && root.contains && root.contains(node)) {
+          try { animations[i].animation.cancel(); } catch (_) {}
+          animations.splice(i, 1);
+        }
+      }
+    }
+    function animate(node, from, to, duration, easing) {
+      if (!node || reduced || typeof node.animate !== 'function') return null;
+      cancelAnimation(node);
+      try {
+        var animation = node.animate([from, to], {
+          duration: duration,
+          easing: easing || 'ease-out',
+          fill: 'forwards'
+        });
+        animations.push({ node: node, animation: animation });
+        return animation;
+      } catch (_) { return null; }
+    }
+    function styleRecord(node, name) {
+      for (var i = 0; i < styleOwners.length; i += 1) {
+        if (styleOwners[i].node === node && styleOwners[i].name === name) return styleOwners[i];
+      }
+      var record = {
+        node: node,
+        name: name,
+        oldValue: node.style.getPropertyValue(name),
+        oldPriority: node.style.getPropertyPriority(name),
+        lastValue: null,
+        lastPriority: null
+      };
+      styleOwners.push(record);
+      return record;
+    }
+    function writeStyle(node, name, value, priority) {
+      var record = styleRecord(node, name);
+      priority = priority || '';
+      node.style.setProperty(name, String(value), priority);
+      record.lastValue = String(value);
+      record.lastPriority = priority;
+    }
+    function restoreStyle(node, name) {
+      for (var i = styleOwners.length - 1; i >= 0; i -= 1) {
+        var record = styleOwners[i];
+        if (record.node !== node || record.name !== name) continue;
+        if (node.style.getPropertyValue(name) === record.lastValue && node.style.getPropertyPriority(name) === record.lastPriority) {
+          if (record.oldValue) node.style.setProperty(name, record.oldValue, record.oldPriority);
+          else node.style.removeProperty(name);
+        }
+        styleOwners.splice(i, 1);
+        return;
+      }
+    }
+    function restoreAllStyles() {
+      for (var i = styleOwners.length - 1; i >= 0; i -= 1) {
+        var record = styleOwners[i];
+        if (record.node.style.getPropertyValue(record.name) === record.lastValue &&
+            record.node.style.getPropertyPriority(record.name) === record.lastPriority) {
+          if (record.oldValue) record.node.style.setProperty(record.name, record.oldValue, record.oldPriority);
+          else record.node.style.removeProperty(record.name);
+        }
+      }
+      styleOwners.length = 0;
+    }
+    function setControlsVisible(show, immediate, force) {
+      if (!controls) return;
+      var node = controls;
+      var wasVisible = controlsVisible;
+      controlsVisible = !!show;
+      var style = computed(node);
+      var currentOpacity = style.opacity || '1';
+      var currentTransform = style.transform || 'none';
+      if (show) restoreStyle(node, 'pointer-events');
+      else writeStyle(node, 'pointer-events', 'none', '');
+
+      if (immediate || reduced || typeof node.animate !== 'function') {
+        cancelAnimation(node);
+        writeStyle(node, 'opacity', show ? '1' : '0', '');
+        writeStyle(node, 'transform', show ? controlsBaseTransform : controlsHiddenTransform, '');
+        return;
+      }
+      if (wasVisible === !!show && !force) return;
+      var animation = animate(node, {
+        opacity: currentOpacity,
+        transform: currentTransform
+      }, {
+        opacity: show ? '1' : '0',
+        transform: show ? controlsBaseTransform : controlsHiddenTransform
+      }, 180, 'ease-out');
+      if (!animation) {
+        writeStyle(node, 'opacity', show ? '1' : '0', '');
+        writeStyle(node, 'transform', show ? controlsBaseTransform : controlsHiddenTransform, '');
+      }
+    }
+    var controlsBaseTransform = 'none';
+    var controlsHiddenTransform = 'translateY(8px)';
+
+    function activeFeed() {
+      if (selectedFeed && connected(selectedFeed)) return selectedFeed;
+      return findActiveControls().feed;
+    }
+    function findActiveControls() {
+      var feeds = all(doc, '[data-e2e="feed-active-video"]');
+      var regular = [];
+      var upper = [];
+      for (var i = 0; i < feeds.length; i += 1) {
+        var feed = feeds[i];
+        if (!visible(feed)) continue;
+        var playerNodes = all(feed, '.xgplayer');
+        var found = null;
+        for (var p = playerNodes.length - 1; p >= 0 && !found; p -= 1) {
+          var controlNodes = all(playerNodes[p], 'xg-controls');
+          for (var c = controlNodes.length - 1; c >= 0; c -= 1) {
+            if (visible(controlNodes[c])) { found = { feed: feed, player: playerNodes[p], controls: controlNodes[c] }; break; }
+          }
+        }
+        if (!found) continue;
+        if (closest(feed, '.upperFeedClass') || closest(feed, '#upperFeedContainer')) upper.push(found);
+        else regular.push(found);
+      }
+      return upper.length ? upper[upper.length - 1] : (regular[regular.length - 1] || { feed: null, player: null, controls: null });
+    }
+    function activeControls() {
+      return findActiveControls();
+    }
+    function popupOpen(playerNode) {
+      if (!playerNode || !playerNode.querySelectorAll) return false;
+      var candidates;
+      try {
+        candidates = playerNode.querySelectorAll('[role="menu"], [role="listbox"], [aria-expanded="true"], .xgplayer-panel, .xgplayer-setting-panel, .xgplayer-playbackrate');
+      } catch (_) { return false; }
+      for (var i = 0; i < candidates.length; i += 1) if (visible(candidates[i])) return true;
+      return false;
+    }
+    function inputFocused() {
+      var active = doc.activeElement;
+      if (!active) return false;
+      var tag = String(active.tagName || '').toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select' ||
+        active.isContentEditable === true || active.getAttribute && active.getAttribute('contenteditable') === 'true';
+    }
+    function interactionHeld() {
+      return pointerHeld || bottomHovered || keyboardMode || inputFocused() || !!(player && doc.activeElement && player.contains && player.contains(doc.activeElement)) || popupOpen(player);
+    }
+    function syncControlIdle() {
+      if (!controls) return;
+      if (interactionHeld()) {
+        clearTimer('idle');
+        if (!controlsVisible) setControlsVisible(true, false);
+      } else resetIdle();
+    }
+    function resetIdle() {
+      clearTimer('idle');
+      if (!controls || !controlsVisible || interactionHeld()) return;
+      setTimer('idle', function () {
+        if (!interactionHeld()) setControlsVisible(false, false);
+        else resetIdle();
+      }, idleDeadline);
+    }
+    function showControls() {
+      if (!controls) return;
+      if (!controlsVisible) setControlsVisible(true, false);
+      resetIdle();
+    }
+    function setControlsObserver(node) {
+      if (node === observedControls) return;
+      if (controlsObserver) controlsObserver.disconnect();
+      controlsObserver = null;
+      observedControls = node;
+      if (!node || typeof win.MutationObserver !== 'function') return;
+      controlsObserver = new win.MutationObserver(function () {
+        // Native playback counters keep mutating; they must not extend idle time.
+        if (interactionHeld() || timers.idle === null || timers.idle === undefined) syncControlIdle();
+      });
+      controlsObserver.observe(node, {
+        attributes: true,
+        attributeFilter: ['class', 'aria-expanded', 'aria-haspopup', 'aria-hidden', 'hidden', 'role'],
+        childList: true,
+        subtree: true
+      });
+    }
+    function releaseControls() {
+      clearTimer('idle');
+      if (controlsObserver) controlsObserver.disconnect();
+      controlsObserver = null;
+      observedControls = null;
+      if (controls) {
+        cancelAnimation(controls);
+        restoreStyle(controls, 'pointer-events');
+        restoreStyle(controls, 'opacity');
+        restoreStyle(controls, 'transform');
+      }
+      controls = null;
+      player = null;
+      selectedFeed = null;
+      controlsVisible = true;
+    }
+    function refreshControls() {
+      var found = activeControls();
+      var next = found.controls;
+      if (!next || !visible(next)) {
+        if (controls) releaseControls();
+        else selectedFeed = null;
+        return;
+      }
+      selectedFeed = found.feed;
+      if (next !== controls) {
+        releaseControls();
+        controls = next;
+        player = found.player;
+        selectedFeed = found.feed;
+        setControlsObserver(controls);
+        var style = computed(controls);
+        controlsBaseTransform = style.transform || 'none';
+        controlsHiddenTransform = 'translateY(8px)' + (controlsBaseTransform && controlsBaseTransform !== 'none' ? ' ' + controlsBaseTransform : '');
+        controlsVisible = true;
+        if (reduced) setControlsVisible(true, true);
+        resetIdle();
+      } else {
+        player = found.player;
+        if (interactionHeld()) {
+          clearTimer('idle');
+          if (!controlsVisible) setControlsVisible(true, false);
+        }
+      }
+    }
+    function all(root, selector) {
+      if (!root || !root.querySelectorAll) return [];
+      try { return Array.prototype.slice.call(root.querySelectorAll(selector)); } catch (_) { return []; }
+    }
+    function activePlayerContainer(owner) {
+      return query(owner || activeFeed(), '.playerContainer') || query(activeFeed(), '.playerContainer') || query(doc, '.playerContainer');
+    }
+    function saveFlipSnapshot(owner) {
+      var playerNode = activePlayerContainer(owner);
+      var oldRect = rect(playerNode);
+      if (!playerNode || !oldRect || oldRect.width <= 0 || oldRect.height <= 0) return null;
+      clearTimer('flipExpiry');
+      pendingFlip = {
+        player: playerNode,
+        owner: owner || null,
+        rect: { left: oldRect.left, top: oldRect.top, width: oldRect.width, height: oldRect.height }
+      };
+      setTimer('flipExpiry', function () { pendingFlip = null; }, 900);
+      return pendingFlip;
+    }
+    function consumeFlip(record) {
+      var saved = pendingFlip;
+      if (!saved) return;
+      if (record && saved.owner && record.owner && saved.owner !== record.owner &&
+          !(saved.owner.contains && saved.owner.contains(record.owner)) &&
+          !(record.owner.contains && record.owner.contains(saved.owner))) return;
+      pendingFlip = null;
+      clearTimer('flipExpiry');
+      if (!connected(saved.player) || reduced) return;
+      var next = rect(saved.player);
+      if (!next || next.width <= 0 || next.height <= 0) return;
+      var dx = saved.rect.left - next.left;
+      var dy = saved.rect.top - next.top;
+      var sx = saved.rect.width / next.width;
+      var sy = saved.rect.height / next.height;
+      if (!isFinite(dx) || !isFinite(dy) || !isFinite(sx) || !isFinite(sy) || Math.abs(dx) + Math.abs(dy) + Math.abs(sx - 1) + Math.abs(sy - 1) < 0.001) return;
+      var base = computed(saved.player).transform || 'none';
+      animate(saved.player, {
+        transformOrigin: '0 0',
+        transform: 'translate(' + dx + 'px, ' + dy + 'px) scale(' + sx + ', ' + sy + ')'
+      }, {
+        transformOrigin: '0 0',
+        transform: base
+      }, 260, 'cubic-bezier(0.2, 0.7, 0.2, 1)');
+    }
+    function currentPanelType(root) {
+      var comment = query(root, '[data-e2e="comment-list"]');
+      var author = query(root, '[data-e2e="author-card-list"]');
+      if (comment && visible(comment)) return { type: 'comment', marker: comment };
+      if (author && visible(author)) return { type: 'author', marker: author };
+      return { type: null, marker: null };
+    }
+    function panelOpen(root) {
+      return !!root && !hasClass(root, 'OzVg4vgu');
+    }
+    function panelLayer(active) {
+      if (!active || !active.marker) return null;
+      if (active.type === 'comment') return closest(active.marker, '.comment-mainContent') || active.marker;
+      return active.marker;
+    }
+    function enterPanel(root) {
+      if (reduced || !root) return;
+      var style = computed(root);
+      animate(root, { transform: 'translateX(28px)', opacity: '0' }, {
+        transform: style.transform || 'none', opacity: style.opacity || '1'
+      }, 260, 'cubic-bezier(0.2, 0.7, 0.2, 1)');
+    }
+    function switchPanelContent(active) {
+      var layer = panelLayer(active);
+      if (!layer || reduced) return;
+      var style = computed(layer);
+      animate(layer, { transform: 'translateY(4px)', opacity: '0' }, {
+        transform: style.transform || 'none', opacity: style.opacity || '1'
+      }, 160, 'ease-out');
+    }
+    function setPanelObserver(record) {
+      if (!record || !record.root || typeof win.MutationObserver !== 'function') return;
+      record.observer = new win.MutationObserver(function () { queuePanelRefresh(); });
+      record.observer.observe(record.root, {
+        attributes: true,
+        attributeFilter: ['class', 'hidden', 'aria-hidden'],
+        childList: true,
+        subtree: true
+      });
+    }
+    function collectPanels() {
+      var result = [];
+      function add(root, owner) {
+        if (!root || result.some(function (item) { return item.root === root; })) return;
+        result.push({ root: root, owner: owner || closest(root.parentElement, '.upperFeedClass') || closest(root.parentElement, '[data-e2e="feed-active-video"]') || root.parentElement });
+      }
+      var uppers = all(doc, '.upperFeedClass, #upperFeedContainer');
+      uppers.forEach(function (upper) { all(upper, '#relatedVideoCard').forEach(function (root) { add(root, closest(root.parentElement, '.upperFeedClass') || upper); }); });
+      var feeds = all(doc, '[data-e2e="feed-active-video"]');
+      feeds.forEach(function (feed) { all(feed, '#relatedVideoCard').forEach(function (root) { add(root, closest(root.parentElement, '.upperFeedClass') || feed); }); });
+      all(doc, '#relatedVideoCard').forEach(function (root) {
+        add(root, closest(root.parentElement, '.upperFeedClass') || closest(root.parentElement, '[data-e2e="feed-active-video"]') || root.parentElement);
+      });
+      return result;
+    }
+    function refreshPanel() {
+      var found = collectPanels();
+      for (var i = panelRecords.length - 1; i >= 0; i -= 1) {
+        if (!found.some(function (item) { return item.root === panelRecords[i].root; })) {
+          if (panelRecords[i].observer) panelRecords[i].observer.disconnect();
+          cancelAnimationsWithin(panelRecords[i].root);
+          panelRecords.splice(i, 1);
+        }
+      }
+      found.forEach(function (item) {
+        var record = panelRecords.find(function (candidate) { return candidate.root === item.root; });
+        if (!record) {
+          record = { root: item.root, owner: item.owner, observer: null, open: false, type: null, initialized: panelScanInitialized };
+          panelRecords.push(record);
+          setPanelObserver(record);
+        } else record.owner = item.owner || record.owner;
+        var open = panelOpen(record.root);
+        var active = open ? currentPanelType(record.root) : { type: null, marker: null };
+        if (!record.initialized) {
+          record.open = open;
+          record.type = active.type;
+          record.initialized = true;
+          return;
+        }
+        if (open && !record.open) {
+          enterPanel(record.root);
+          consumeFlip(record);
+        } else if (!open && record.open) {
+          cancelAnimationsWithin(record.root);
+          consumeFlip(record);
+        } else if (open && record.open && active.type && active.type !== record.type) {
+          switchPanelContent(active);
+        }
+        record.open = open;
+        record.type = active.type;
+      });
+      panelScanInitialized = true;
+    }
+    function queueRefresh() {
+      if (destroyed || refreshQueued) return;
+      refreshQueued = true;
+      setTimer('refresh', function () {
+        refreshQueued = false;
+        refresh();
+      }, 0);
+    }
+    function queuePanelRefresh() {
+      if (destroyed || panelRefreshQueued) return;
+      panelRefreshQueued = true;
+      setTimer('panelRefresh', function () {
+        panelRefreshQueued = false;
+        refreshPanel();
+      }, 0);
+    }
+    function nodeAffectsTrackedPlayer(node) {
+      if (!node) return false;
+      if (node === selectedFeed || node === controls || node === player) return true;
+      if (node.contains) {
+        if (selectedFeed && node.contains(selectedFeed) || controls && node.contains(controls) || player && node.contains(player)) return true;
+        for (var i = 0; i < panelRecords.length; i += 1) if (node.contains(panelRecords[i].root)) return true;
+      }
+      return false;
+    }
+    function relevantChildListMutation(records) {
+      var selector = '[data-e2e="feed-active-video"], .upperFeedClass, #upperFeedContainer, #relatedVideoCard, .playerContainer, .xgplayer, xg-controls';
+      for (var i = 0; i < records.length; i += 1) {
+        var record = records[i];
+        if (record.type !== 'childList') continue;
+        var nodes = [];
+        for (var a = 0; record.addedNodes && a < record.addedNodes.length; a += 1) nodes.push(record.addedNodes[a]);
+        for (var r = 0; record.removedNodes && r < record.removedNodes.length; r += 1) nodes.push(record.removedNodes[r]);
+        for (var n = 0; n < nodes.length; n += 1) {
+          var node = nodes[n];
+          if (nodeAffectsTrackedPlayer(node)) return true;
+          if (node.nodeType !== 1 && node.nodeType !== 11) continue;
+          try { if (node.matches && node.matches(selector) || node.querySelector && node.querySelector(selector)) return true; } catch (_) {}
+        }
+      }
+      return false;
+    }
+    function triggerKind(target) {
+      if (!target) return null;
+      if (closest(target, '[data-e2e="feed-comment-icon"]')) return 'comment';
+      if (closest(target, 'a[data-e2e="video-avatar"]')) return 'author';
+      if (closest(target, '#semiTabcomment')) return 'comment-tab';
+      if (closest(target, '#semiTabauthor_card')) return 'author-tab';
+      if (closest(target, '.xgplayer')) return 'player';
+      return null;
+    }
+    function closeSvgFor(target) {
+      var svg = closest(target, 'svg.vuTeHwH2');
+      if (!svg || !closest(svg, '#relatedVideoCard .QcL0CUzR svg.vuTeHwH2')) return null;
+      return svg;
+    }
+    function replayNativeClose(close) {
+      if (!close || destroyed || !connected(close.svg) || closest(close.svg, '#relatedVideoCard') !== close.root || !panelOpen(close.root)) return;
+      if (close.flip) {
+        clearTimer('flipExpiry');
+        pendingFlip = close.flip;
+        setTimer('flipExpiry', function () { pendingFlip = null; }, 900);
+      }
+      replayingClose = true;
+      try {
+        var event;
+        if (typeof win.MouseEvent === 'function') event = new win.MouseEvent('click', { bubbles: true, cancelable: true, view: win });
+        else if (typeof doc.createEvent === 'function') {
+          event = doc.createEvent('MouseEvent');
+          event.initMouseEvent('click', true, true, win, 1, 0, 0, 0, 0, false, false, false, false, 0, null);
+        }
+        if (event && close.svg.dispatchEvent) close.svg.dispatchEvent(event);
+        else if (typeof close.svg.click === 'function') close.svg.click();
+      } catch (_) {
+        try { if (typeof close.svg.click === 'function') close.svg.click(); } catch (__) {}
+      }
+      replayingClose = false;
+      queuePanelRefresh();
+    }
+    function handleCloseCapture(event, svg) {
+      var root = closest(svg, '#relatedVideoCard');
+      if (!root || !panelOpen(root)) return;
+      if (event.preventDefault) event.preventDefault();
+      if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+      else if (event.stopPropagation) event.stopPropagation();
+      if (pendingClose) return;
+      var record = panelRecords.find(function (item) { return item.root === root; });
+      var flip = saveFlipSnapshot(record && record.owner);
+      pendingClose = { svg: svg, root: root, owner: record && record.owner, flip: flip };
+      if (!reduced) {
+        var style = computed(root);
+        animate(root, {
+          transform: style.transform || 'none',
+          opacity: style.opacity || '1'
+        }, {
+          transform: 'translateX(28px)',
+          opacity: '0'
+        }, 240, 'cubic-bezier(0.2, 0.7, 0.2, 1)');
+      }
+      setTimer('close', function () {
+        var close = pendingClose;
+        pendingClose = null;
+        if (!close || destroyed) return;
+        replayNativeClose(close);
+      }, reduced ? 0 : 240);
+    }
+    function onClickCapture(event) {
+      if (destroyed) return;
+      var target = event.target;
+      if (replayingClose) return;
+      var closeSvg = closeSvgFor(target);
+      if (closeSvg) {
+        handleCloseCapture(event, closeSvg);
+        return;
+      }
+      var kind = triggerKind(target);
+      if (kind === 'comment' || kind === 'author') {
+        var owner = closest(target, '.upperFeedClass') || closest(target, '#upperFeedContainer') || closest(target, '[data-e2e="feed-active-video"]') || activeFeed();
+        saveFlipSnapshot(owner);
+      }
+    }
+    function onClick(event) {
+      if (destroyed) return;
+      var kind = triggerKind(event.target);
+      if (kind === 'comment' || kind === 'author' || kind === 'comment-tab' || kind === 'author-tab') queuePanelRefresh();
+      else if (kind === 'player') syncControlIdle();
+    }
+    function onPointerMove(event) {
+      if (destroyed) return;
+      keyboardMode = false;
+      var feed = activeFeed();
+      var box = rect(feed);
+      var type = event.pointerType;
+      var isMouse = !type || type === 'mouse' || type === 'pen';
+      var overControls = !!(controls && (controls === event.target || controls.contains && controls.contains(event.target)));
+      var controlBox = controls && rect(controls);
+      if (isMouse && controlBox && event.clientX >= controlBox.left && event.clientX <= controlBox.right && event.clientY >= controlBox.top && event.clientY <= controlBox.bottom) overControls = true;
+      bottomHovered = isMouse && overControls;
+      var inRevealZone = isMouse && box && event.clientY >= box.bottom - 80 && event.clientY <= box.bottom && event.clientX >= box.left && event.clientX <= box.right;
+      if (inRevealZone) showControls();
+      else if (controls && controlsVisible) syncControlIdle();
+    }
+    function onPointerDown(event) {
+      if (!controls || !player) return;
+      if (player.contains && player.contains(event.target)) {
+        pointerHeld = true;
+        showControls();
+      }
+    }
+    function onPointerUp() {
+      if (!pointerHeld) return;
+      pointerHeld = false;
+      syncControlIdle();
+    }
+    function onKeyDown(event) {
+      if (event && (event.key === 'Shift' || event.key === 'Control' || event.key === 'Alt' || event.key === 'Meta')) return;
+      keyboardMode = true;
+      if (controls) showControls();
+    }
+    function onFocusIn(event) {
+      if (!controls) return;
+      var target = event.target;
+      if (inputFocused() || player && player.contains && player.contains(target)) {
+        showControls();
+        clearTimer('idle');
+      }
+    }
+    function onFocusOut() {
+      if (!controls) return;
+      setTimer('focus', function () { syncControlIdle(); }, 0);
+    }
+    function onWindowBlur() {
+      keyboardMode = false;
+      pointerHeld = false;
+      bottomHovered = false;
+      syncControlIdle();
+    }
+    function onMotionChange(event) {
+      reduced = !!(event && event.matches);
+      if (reduced) {
+        for (var i = 0; i < animations.length; i += 1) {
+          try { animations[i].animation.cancel(); } catch (_) {}
+        }
+        animations.length = 0;
+        if (controls) setControlsVisible(controlsVisible, true);
+        if (pendingClose) {
+          clearTimer('close');
+          var close = pendingClose;
+          pendingClose = null;
+          replayNativeClose(close);
+        }
+      } else if (controls) {
+        restoreStyle(controls, 'opacity');
+        restoreStyle(controls, 'transform');
+        setControlsVisible(controlsVisible, false, true);
+      }
+    }
+    function refresh() {
+      if (destroyed) return;
+      refreshControls();
+      refreshPanel();
+    }
+
+    if (typeof win.matchMedia === 'function') {
+      try {
+        media = win.matchMedia('(prefers-reduced-motion: reduce)');
+        reduced = !!media.matches;
+        mediaListener = onMotionChange;
+        if (media.addEventListener) media.addEventListener('change', mediaListener);
+        else if (media.addListener) media.addListener(mediaListener);
+      } catch (_) { media = null; }
+    }
+    doc.addEventListener('click', onClickCapture, true);
+    doc.addEventListener('click', onClick, false);
+    doc.addEventListener('pointermove', onPointerMove, { passive: true });
+    doc.addEventListener('pointerdown', onPointerDown, true);
+    doc.addEventListener('pointerup', onPointerUp, true);
+    doc.addEventListener('pointercancel', onPointerUp, true);
+    doc.addEventListener('keydown', onKeyDown, true);
+    doc.addEventListener('focusin', onFocusIn, true);
+    doc.addEventListener('focusout', onFocusOut, true);
+    if (win.addEventListener) win.addEventListener('blur', onWindowBlur);
+
+    var Observer = win.MutationObserver;
+    if (typeof Observer === 'function' && doc.body) {
+      globalObserver = new Observer(function (records) {
+        if (relevantChildListMutation(records)) queueRefresh();
+      });
+      globalObserver.observe(doc.body, { childList: true, subtree: true });
+    }
+    refresh();
+
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      for (var name in timers) clearTimer(name);
+      if (globalObserver) globalObserver.disconnect();
+      for (var panelIndex = 0; panelIndex < panelRecords.length; panelIndex += 1) {
+        if (panelRecords[panelIndex].observer) panelRecords[panelIndex].observer.disconnect();
+        cancelAnimation(panelRecords[panelIndex].root);
+      }
+      panelRecords.length = 0;
+      doc.removeEventListener('click', onClickCapture, true);
+      doc.removeEventListener('click', onClick, false);
+      doc.removeEventListener('pointermove', onPointerMove, { passive: true });
+      doc.removeEventListener('pointerdown', onPointerDown, true);
+      doc.removeEventListener('pointerup', onPointerUp, true);
+      doc.removeEventListener('pointercancel', onPointerUp, true);
+      doc.removeEventListener('keydown', onKeyDown, true);
+      doc.removeEventListener('focusin', onFocusIn, true);
+      doc.removeEventListener('focusout', onFocusOut, true);
+      if (win.removeEventListener) win.removeEventListener('blur', onWindowBlur);
+      if (media && mediaListener) {
+        if (media.removeEventListener) media.removeEventListener('change', mediaListener);
+        else if (media.removeListener) media.removeListener(mediaListener);
+      }
+      for (var i = 0; i < animations.length; i += 1) {
+        try { animations[i].animation.cancel(); } catch (_) {}
+      }
+      animations.length = 0;
+      pendingClose = null;
+      pendingFlip = null;
+      releaseControls();
+      restoreAllStyles();
+    }
+
+    return { refresh: refresh, destroy: destroy };
+  }
+
+  function installInPage(win, doc, playerMotionFactory) {
     'use strict';
     win = win || window;
     doc = doc || document;
+    if (!playerMotionFactory && typeof createPlayerMotion === 'function') playerMotionFactory = createPlayerMotion;
 
-    var VERSION = '1.3.0';
+    var VERSION = '1.4.0';
     var TOGGLE_ID = 'douyin-sidebar-layout-toggle';
     var STYLE_ID = 'douyin-sidebar-layout-style';
     var BODY_STATE = 'data-douyin-sidebar-layout';
@@ -50,6 +778,7 @@
     var refreshTimer = null;
     var destroyed = false;
     var api = null;
+    var playerMotion = null;
     var ownedStyle = null;
     var originalBodyState = null;
     var actionProbeComplete = false;
@@ -77,7 +806,7 @@
     if (!doc) return null;
     if (!doc.body || !doc.documentElement) {
       var retry = function () {
-        if (doc.body && doc.documentElement) installInPage(win, doc);
+        if (doc.body && doc.documentElement) installInPage(win, doc, playerMotionFactory);
         else win.setTimeout(retry, 40);
       };
       if (doc.readyState === 'loading' && doc.addEventListener) doc.addEventListener('DOMContentLoaded', retry, { once: true });
@@ -440,7 +1169,7 @@
     }
 
     function inPopupTree(node) {
-      try { return !!(node.closest && node.closest('.semi-portal,[role="menu"],[role="menuitem"],.semi-dropdown,.FYnN9uYV,.h4SyTldT,.mahkhHpk')); }
+      try { return !!(node.closest && node.closest('.semi-portal,[role="menu"],[role="menuitem"],.semi-dropdown,.FYnN9uYV,.h4SyTldT,.mahkhHpk,.sYw1LTOe.TZk3NEdv')); }
       catch (_) { return false; }
     }
 
@@ -552,9 +1281,205 @@
       hiddenEntries = [];
     }
 
+    // Layout v14 helpers: native search panels, icon slots and presentation guard.
+    var detailDiscoveryObserver = null;
+    var detailStateObserver = null;
+    var observedDetailRoot = null;
+    var presentationFullscreenHandler = null;
+    var DETAIL_SELECTOR = '#dy-modal-video-container-waterFall[data-e2e="modal-video-container"].modal-video-container';
+
+    function normalizeActionIconSlots(state) {
+      if (!state || state.control || state.key === 'search' || !state.labelNode) return;
+      var row = state.labelNode.parentElement;
+      if (!row) return;
+      var icons = [];
+      try { icons = row.querySelectorAll('svg, i, img'); } catch (_) {}
+      for (var i = 0; i < icons.length; i++) {
+        var icon = icons[i];
+        if (inPopupTree(icon)) continue;
+        try { if (icon.closest('.semi-badge, .zMTV2bxK, #pushListBoxId')) continue; } catch (_) {}
+        var node = icon;
+        var depth = 0;
+        while (node && node !== row && depth++ < 10) {
+          setActionStyle(state, node, 'width', '24px');
+          setActionStyle(state, node, 'min-width', '24px');
+          setActionStyle(state, node, 'max-width', '24px');
+          setActionStyle(state, node, 'height', '24px');
+          setActionStyle(state, node, 'min-height', '24px');
+          setActionStyle(state, node, 'max-height', '24px');
+          setActionStyle(state, node, 'flex', '0 0 24px');
+          setActionStyle(state, node, 'box-sizing', 'border-box');
+          setActionStyle(state, node, 'padding', '0');
+          setActionStyle(state, node, 'margin', '0');
+          setActionStyle(state, node, 'border', '0');
+          setActionStyle(state, node, 'transform', 'none');
+          setActionStyle(state, node, 'display', 'flex');
+          setActionStyle(state, node, 'align-items', 'center');
+          setActionStyle(state, node, 'justify-content', 'center');
+          if (node.tagName === 'I') {
+            setActionStyle(state, node, 'font-size', '24px');
+            setActionStyle(state, node, 'line-height', '24px');
+          }
+          node = node.parentElement;
+        }
+      }
+    }
+
+    // Called by the write-only spring frame path; this helper reads no geometry.
+    function applySearchRowFrame(state, width) {
+      if (!state || !state.search || !state.inputFrame) return;
+      var p = collapseProgress(width);
+      var bar = state.inputFrame.parentElement;
+      if (bar) {
+        setActionStyle(state, bar, 'padding', '0 ' + mix(16, 12, p) + 'px');
+        setActionStyle(state, bar, 'gap', mix(12, 0, p) + 'px');
+        setActionStyle(state, bar, 'justify-content', p > .98 ? 'center' : 'flex-start');
+      }
+      setActionStyle(state, state.inputFrame, 'display', p > .98 ? 'none' : 'flex');
+      setActionStyle(state, state.inputFrame, 'opacity', String(Math.pow(1 - p, 2)));
+    }
+
+    function styleSearchPortal(state, portal) {
+      var railRight = dockLayout ? dockLayout.left + (layoutWidth || dockLayout.width) : expandedWidth;
+      var available = Math.max(1, win.innerWidth - railRight - 16);
+      var searchWidth = Math.min(420, available);
+      var maxHeight = Math.max(1, win.innerHeight - 16);
+      setActionStyle(state, portal, 'width', searchWidth + 'px');
+      setActionStyle(state, portal, 'min-width', '0');
+      setActionStyle(state, portal, 'max-width', searchWidth + 'px');
+      setActionStyle(state, portal, 'box-sizing', 'border-box');
+      setActionStyle(state, portal, 'max-height', maxHeight + 'px');
+      setActionStyle(state, portal, 'overflow-y', 'auto');
+      // This is the actual native history/guess/hot shell, separate from .mahkhHpk.
+      var nativePanel = false;
+      try { nativePanel = portal.matches('.sYw1LTOe.TZk3NEdv'); } catch (_) {}
+      if (!nativePanel) return;
+      setActionStyle(state, portal, 'height', 'auto');
+      setActionStyle(state, portal, 'min-height', '0');
+      setActionStyle(state, portal, 'overflow', 'hidden');
+      var inner = null;
+      var scroll = null;
+      try {
+        inner = portal.querySelector('.MhqtMkwi');
+        scroll = inner && inner.querySelector('.jCxWc0bl');
+      } catch (_) {}
+      // Only these two proven sizing ancestors are changed. Native widget layouts
+      // and their history/guess/hot item handlers remain entirely untouched.
+      [inner, scroll].forEach(function (node) {
+        if (!node) return;
+        setActionStyle(state, node, 'width', '100%');
+        setActionStyle(state, node, 'min-width', '0');
+        setActionStyle(state, node, 'max-width', '100%');
+        setActionStyle(state, node, 'height', 'auto');
+        setActionStyle(state, node, 'min-height', '0');
+        setActionStyle(state, node, 'box-sizing', 'border-box');
+      });
+      if (inner) {
+        setActionStyle(state, inner, 'max-height', Math.max(1, maxHeight - 5) + 'px');
+        setActionStyle(state, inner, 'overflow', 'hidden');
+      }
+      if (scroll) {
+        setActionStyle(state, scroll, 'max-height', Math.max(1, maxHeight - 21) + 'px');
+        setActionStyle(state, scroll, 'overflow-x', 'hidden');
+        setActionStyle(state, scroll, 'overflow-y', 'auto');
+        setActionStyle(state, scroll, 'overscroll-behavior', 'contain');
+      }
+    }
+
+    function currentVideoDetail() {
+      var node = null;
+      try { node = doc.getElementById('dy-modal-video-container-waterFall'); } catch (_) {}
+      if (!node || !node.isConnected) return null;
+      try { if (!node.matches(DETAIL_SELECTOR)) return null; } catch (_) { return null; }
+      return node;
+    }
+
+    function syncToggleVisibility() {
+      if (!toggle || !toggle.isConnected) return;
+      var detail = currentVideoDetail();
+      var detailStyle = null;
+      try { if (detail) detailStyle = win.getComputedStyle(detail); } catch (_) {}
+      var detailShown = !!(detail && detail.getAttribute('hidden') === null && detail.getAttribute('aria-hidden') !== 'true' &&
+        (!detailStyle || detailStyle.display !== 'none' && detailStyle.visibility !== 'hidden'));
+      var blocked = destroyed || !activeNav || !visible(activeNav) || !!doc.fullscreenElement || detailShown;
+      // A retained but CSS-hidden native detail must not keep the :has guard active.
+      // With no detail mounted, remove the override so its next mount hides at once.
+      if (detail && !detailShown) toggle.setAttribute('data-douyin-sidebar-layout-detail-clear', 'true');
+      else toggle.removeAttribute('data-douyin-sidebar-layout-detail-clear');
+      toggle.disabled = !!blocked;
+      toggle.setAttribute('aria-hidden', blocked ? 'true' : 'false');
+      if (blocked) {
+        toggle.style.setProperty('visibility', 'hidden', 'important');
+        toggle.style.setProperty('pointer-events', 'none', 'important');
+      } else {
+        // Do not force visible inline: CSS :has must be able to hide a new modal
+        // during the interval before its first MutationObserver delivery.
+        toggle.style.removeProperty('visibility');
+        toggle.style.removeProperty('pointer-events');
+      }
+    }
+
+    function rebindPresentationDetail() {
+      var next = currentVideoDetail();
+      if (next === observedDetailRoot) return false;
+      observedDetailRoot = next;
+      if (detailStateObserver) detailStateObserver.disconnect();
+      if (detailStateObserver && next) {
+        // Watch exact detail/ancestor visibility, never video-feed attributes.
+        for (var node = next; node; node = node.parentElement) {
+          detailStateObserver.observe(node, { attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'] });
+          if (node === doc.body) break;
+        }
+      }
+      return true;
+    }
+
+    function installPresentationGuard() {
+      if (presentationFullscreenHandler) return;
+      presentationFullscreenHandler = function () { syncToggleVisibility(); };
+      if (doc.addEventListener) doc.addEventListener('fullscreenchange', presentationFullscreenHandler, false);
+      var GuardObserver = win.MutationObserver;
+      if (GuardObserver) {
+        detailStateObserver = new GuardObserver(function () { syncToggleVisibility(); });
+        detailDiscoveryObserver = new GuardObserver(function (mutations) {
+          // Search only changed subtrees for the exact modal id; ordinary feed
+          // mutations never trigger detail geometry or toggle state work.
+          var relevant = false;
+          for (var i = 0; i < mutations.length && !relevant; i++) {
+            var changed = [];
+            var mutation = mutations[i];
+            Array.prototype.push.apply(changed, mutation.addedNodes || []);
+            Array.prototype.push.apply(changed, mutation.removedNodes || []);
+            for (var j = 0; j < changed.length; j++) {
+              var candidate = changed[j];
+              if (!candidate || candidate.nodeType !== 1) continue;
+              if (candidate.id === 'dy-modal-video-container-waterFall') { relevant = true; break; }
+              try { if (candidate.querySelector('#dy-modal-video-container-waterFall')) { relevant = true; break; } } catch (_) {}
+            }
+          }
+          if (relevant && rebindPresentationDetail()) syncToggleVisibility();
+        });
+        detailDiscoveryObserver.observe(doc.body, { childList: true, subtree: true });
+        rebindPresentationDetail();
+      }
+      syncToggleVisibility();
+    }
+
+    function destroyPresentationGuard() {
+      if (detailDiscoveryObserver) detailDiscoveryObserver.disconnect();
+      if (detailStateObserver) detailStateObserver.disconnect();
+      detailDiscoveryObserver = null;
+      detailStateObserver = null;
+      observedDetailRoot = null;
+      if (presentationFullscreenHandler && doc.removeEventListener) doc.removeEventListener('fullscreenchange', presentationFullscreenHandler, false);
+      presentationFullscreenHandler = null;
+    }
+
     function findSearch() {
       var input = null;
-      try { input = doc.querySelector('[data-e2e="searchbar-input"]'); } catch (_) {}
+      var header = doc.getElementById('douyin-header');
+      if (!header) return null;
+      try { input = header.querySelector('[data-e2e="searchbar-input"]'); } catch (_) {}
       if (!input) return null;
       var root = null;
       try { root = input.closest('.ov6B8lHR'); } catch (_) {}
@@ -572,13 +1497,17 @@
         state.originalPlaceholder = found.input.getAttribute('placeholder');
         found.input.setAttribute('placeholder', '搜索');
         state.searchClickHandler = function (event) {
-          if (doc.body.getAttribute(BODY_STATE) !== 'collapsed') return;
+          if (doc.body.getAttribute(BODY_STATE) !== 'collapsed' || event.target && inPopupTree(event.target)) return;
           if (event.preventDefault) event.preventDefault();
           if (event.stopPropagation) event.stopPropagation();
           state.pendingFocus = true;
           setCollapsed(false);
         };
         state.root.addEventListener('click', state.searchClickHandler, true);
+      }
+      if (!state.searchPanelFocusHandler) {
+        state.searchPanelFocusHandler = function () { syncActionPortals(state, state.shown !== false); };
+        state.root.addEventListener('focusin', state.searchPanelFocusHandler, false);
       }
       var frame = found.input.parentElement;
       var bar = frame && frame.parentElement;
@@ -593,29 +1522,65 @@
       });
       if (bar) {
         setActionStyle(state, bar, 'display', 'flex');
-        setActionStyle(state, bar, 'padding', '0');
-        setActionStyle(state, bar, 'gap', '0');
+        setActionStyle(state, bar, 'align-items', 'center');
+        setActionStyle(state, bar, 'border', '0');
+        setActionStyle(state, bar, 'background', 'transparent');
       }
       if (frame) {
         setActionStyle(state, frame, 'flex', '1 1 0%');
+        setActionStyle(state, frame, 'width', '0');
+        setActionStyle(state, frame, 'order', '0');
+        setActionStyle(state, frame, 'align-items', 'center');
+        setActionStyle(state, frame, 'padding', '0');
+        setActionStyle(state, frame, 'border', '0');
+        setActionStyle(state, frame, 'background', 'transparent');
         setActionStyle(state, frame, 'overflow', 'hidden');
       }
       ['width', 'max-width'].forEach(function (name) { setActionStyle(state, found.input, name, '100%'); });
       setActionStyle(state, found.input, 'min-width', '0');
-      setActionStyle(state, found.input, 'font-size', '14px');
-      setActionStyle(state, found.input, 'padding', '0 6px');
+      setActionStyle(state, found.input, 'font-size', '16px');
+      setActionStyle(state, found.input, 'line-height', '24px');
+      setActionStyle(state, found.input, 'height', '40px');
+      setActionStyle(state, found.input, 'padding', '0');
+      setActionStyle(state, found.input, 'border', '0');
+      setActionStyle(state, found.input, 'background', 'transparent');
+      setActionStyle(state, found.input, 'color', 'rgba(255,255,255,.75)');
+      setActionStyle(state, found.input, 'text-overflow', 'ellipsis');
       setActionStyle(state, found.input, 'box-sizing', 'border-box');
-      setActionStyle(state, found.button, 'flex', '0 0 36px');
-      setActionStyle(state, found.button, 'width', '36px');
-      setActionStyle(state, found.button, 'min-width', '36px');
+      setActionStyle(state, found.button, 'order', '-1');
+      setActionStyle(state, found.button, 'flex', '0 0 24px');
+      setActionStyle(state, found.button, 'width', '24px');
+      setActionStyle(state, found.button, 'min-width', '24px');
+      setActionStyle(state, found.button, 'max-width', '24px');
+      setActionStyle(state, found.button, 'border', '0');
+      setActionStyle(state, found.button, 'background', 'transparent');
+      setActionStyle(state, found.button, 'color', 'rgba(255,255,255,.75)');
+      setActionStyle(state, found.button, 'box-sizing', 'border-box');
+      setActionStyle(state, found.button, 'transform', 'none');
+      setActionStyle(state, found.button, 'left', '0');
       setActionStyle(state, found.button, 'height', '40px');
       setActionStyle(state, found.button, 'padding', '0');
       setActionStyle(state, found.button, 'justify-content', 'center');
+      var magnifier = found.button.querySelector('svg');
+      if (magnifier) {
+        setActionStyle(state, magnifier, 'color', 'rgba(255,255,255,.75)');
+        setActionStyle(state, magnifier, 'fill', 'currentColor');
+        Array.prototype.forEach.call(magnifier.querySelectorAll('path'), function (path) {
+          setActionStyle(state, path, 'fill', 'rgba(255,255,255,.75)');
+        });
+        setActionStyle(state, magnifier, 'width', '24px');
+        setActionStyle(state, magnifier, 'height', '24px');
+        setActionStyle(state, magnifier, 'flex', '0 0 24px');
+        setActionStyle(state, magnifier, 'box-sizing', 'border-box');
+        setActionStyle(state, magnifier, 'margin', '0');
+        setActionStyle(state, magnifier, 'padding', '0');
+      }
       var divider = null;
       try { divider = found.root.querySelector('.S5q6TZQt'); } catch (_) {}
       if (divider) setActionStyle(state, divider, 'display', 'none');
       if (state.labelNode) setActionStyle(state, state.labelNode, 'display', 'none');
       applyActionFrame(state, layoutWidth || navBox.width);
+      applySearchRowFrame(state, layoutWidth || navBox.width);
       var header = doc.getElementById('douyin-header');
       var right = doc.getElementById('douyin-right-container');
       if (header && header.contains(found.root) && right) {
@@ -739,7 +1704,9 @@
         try { add(state.root.querySelector('.h4SyTldT')); } catch (_) {}
       }
       if (state.key === 'search') {
-        try { add(state.root.querySelector('.mahkhHpk')); } catch (_) {}
+        var searchPanels = [];
+        try { searchPanels = state.root.querySelectorAll('.mahkhHpk, .GySDQyGR > .sYw1LTOe.TZk3NEdv'); } catch (_) {}
+        Array.prototype.forEach.call(searchPanels, add);
       }
       var fixed = [];
       try { fixed = state.root.querySelectorAll('[id]'); } catch (_) {}
@@ -769,8 +1736,16 @@
         var portal = record.node;
         if (!portal.isConnected) return;
         var row = state.frame;
-        var left = row.left + row.width + (state.portalAnchorOverflow || 0) + 8;
-        if (left + record.width > win.innerWidth - 8) left = Math.max(8, row.left - record.width - 8);
+        var left = state.key === 'search' && dockLayout ? dockLayout.left + (layoutWidth || dockLayout.width) + 8 : row.left + row.width + (state.portalAnchorOverflow || 0) + 8;
+        var portalWidth = record.width;
+        if (state.key === 'search') {
+          // Cached arithmetic keeps a narrow-window popup inside the viewport
+          // while the rail changes width; no geometry is read in spring frames.
+          portalWidth = Math.min(420, Math.max(1, win.innerWidth - left - 8));
+          setActionStyle(state, portal, 'width', portalWidth + 'px');
+          setActionStyle(state, portal, 'max-width', portalWidth + 'px');
+        }
+        if (left + portalWidth > win.innerWidth - 8) left = Math.max(8, row.left - portalWidth - 8);
         var top = Math.max(8, Math.min(row.top, win.innerHeight - Math.max(record.height, 24) - 8));
         setActionStyle(state, portal, 'left', Math.round(left - record.offsetLeft) + 'px');
         setActionStyle(state, portal, 'top', Math.round(top - record.offsetTop) + 'px');
@@ -800,15 +1775,7 @@
         setActionStyle(state, portal, 'animation', 'none');
         setActionStyle(state, portal, 'right', 'auto');
         setActionStyle(state, portal, 'bottom', 'auto');
-        if (state.key === 'search') {
-          var searchWidth = Math.max(120, Math.min(420, win.innerWidth - (dockLayout ? dockLayout.left + expandedWidth : expandedWidth) - 24));
-          setActionStyle(state, portal, 'width', searchWidth + 'px');
-          setActionStyle(state, portal, 'min-width', '0');
-          setActionStyle(state, portal, 'max-width', searchWidth + 'px');
-          setActionStyle(state, portal, 'box-sizing', 'border-box');
-          setActionStyle(state, portal, 'max-height', Math.max(100, win.innerHeight - 16) + 'px');
-          setActionStyle(state, portal, 'overflow-y', 'auto');
-        }
+        if (state.key === 'search') styleSearchPortal(state, portal);
         if (state.key === 'avatar' || state.key === 'notifications') {
           setActionStyle(state, portal, 'max-height', Math.max(100, win.innerHeight - 16) + 'px');
           setActionStyle(state, portal, 'overflow-y', 'auto');
@@ -988,6 +1955,28 @@
       try {
         if (!old.control && action.key !== 'avatar' && action.key !== 'search') old.badges = Array.prototype.slice.call(root.querySelectorAll('.semi-badge, .zMTV2bxK')).filter(function (node) { return !inPopupTree(node) && !(node.closest && node.closest('#pushListBoxId')); }).map(function (node) { return { node: node, dots: Array.prototype.slice.call(node.children || []) }; });
       } catch (_) {}
+      (old.badges || []).forEach(function (record) {
+        setActionStyle(old, record.node, 'position', 'fixed');
+        setActionStyle(old, record.node, 'right', 'auto');
+        setActionStyle(old, record.node, 'bottom', 'auto');
+        setActionStyle(old, record.node, 'transform', 'none');
+        record.dots.forEach(function (dot) {
+          setActionStyle(old, dot, 'left', '0');
+          setActionStyle(old, dot, 'right', 'auto');
+          setActionStyle(old, dot, 'top', '0');
+          setActionStyle(old, dot, 'transform', 'none');
+        });
+      });
+      setActionStyle(old, root, 'min-width', '0');
+      setActionStyle(old, root, 'max-width', 'none');
+      setActionStyle(old, root, 'min-height', '0');
+      setActionStyle(old, root, 'padding', '0');
+      if (old.control) setActionStyle(old, root, 'justify-content', 'center');
+      else setActionStyle(old, root, 'height', '40px');
+      if (old.labelNode && old.key !== 'search') {
+        setActionStyle(old, old.labelNode, 'display', old.control ? 'none' : 'block');
+        if (!old.control) setActionStyle(old, old.labelNode, 'width', 'auto');
+      }
       setActionStyle(old, root, 'pointer-events', 'auto');
       setActionStyle(old, root, '-webkit-app-region', 'no-drag');
       setActionStyle(old, root, 'position', 'fixed');
@@ -1003,6 +1992,7 @@
       setActionStyle(old, root, 'text-align', 'left');
       setActionStyle(old, root, 'transition-property', 'none');
       attachActionInteraction(old);
+      if (typeof normalizeActionIconSlots === 'function') normalizeActionIconSlots(old);
       applyActionFrame(old, layoutWidth || navBox.width);
     }
 
@@ -1028,13 +2018,9 @@
       var root = state.root;
       setActionStyle(state, root, 'left', left + 'px');
       setActionStyle(state, root, 'top', top + 'px');
-      ['width', 'min-width', 'max-width'].forEach(function (name) { setActionStyle(state, root, name, rowWidth + 'px'); });
-      setActionStyle(state, root, 'height', (control ? mix(32, 28, p) : 40) + 'px');
-      setActionStyle(state, root, 'min-height', '0');
-      setActionStyle(state, root, 'padding', '0');
+      setActionStyle(state, root, 'width', rowWidth + 'px');
+      if (control) setActionStyle(state, root, 'height', (mix(32, 28, p)) + 'px');
       if (control) {
-        setActionStyle(state, root, 'justify-content', 'center');
-        if (state.labelNode) setActionStyle(state, state.labelNode, 'display', 'none');
       } else if (state.key === 'search') {
         if (state.labelNode) setActionStyle(state, state.labelNode, 'display', 'none');
         if (state.inputFrame) {
@@ -1047,29 +2033,17 @@
           setActionStyle(state, state.search.button, 'margin-left', '0');
           setActionStyle(state, state.search.button, 'margin-right', '0');
         }
+        if (typeof applySearchRowFrame === 'function') applySearchRowFrame(state, width);
       } else if (state.labelNode) {
         var parent = state.labelNode.parentElement;
         setActionStyle(state, parent, 'gap', mix(12, 0, p) + 'px');
         setActionStyle(state, parent, 'padding', '0 ' + mix(16, 12, p) + 'px');
-        setActionStyle(state, state.labelNode, 'display', 'block');
-        setActionStyle(state, state.labelNode, 'width', 'auto');
         setActionStyle(state, state.labelNode, 'max-width', (80 * (1 - p)) + 'px');
         setActionStyle(state, state.labelNode, 'opacity', String(Math.pow(1 - p, 2)));
       }
       (state.badges || []).forEach(function (record) {
-        var badge = record.node;
-        setActionStyle(state, badge, 'position', 'fixed');
-        setActionStyle(state, badge, 'left', (left + mix(16, 12, p) + 20) + 'px');
-        setActionStyle(state, badge, 'top', (top + 4) + 'px');
-        setActionStyle(state, badge, 'right', 'auto');
-        setActionStyle(state, badge, 'bottom', 'auto');
-        setActionStyle(state, badge, 'transform', 'none');
-        record.dots.forEach(function (dot) {
-          setActionStyle(state, dot, 'left', '0');
-          setActionStyle(state, dot, 'right', 'auto');
-          setActionStyle(state, dot, 'top', '0');
-          setActionStyle(state, dot, 'transform', 'none');
-        });
+        setActionStyle(state, record.node, 'left', (left + mix(16, 12, p) + 20) + 'px');
+        setActionStyle(state, record.node, 'top', (top + 4) + 'px');
       });
     }
 
@@ -1077,6 +2051,7 @@
       if (!old || !old.root) return;
       var root = old.root;
       if (old.searchClickHandler) root.removeEventListener('click', old.searchClickHandler, true);
+      if (old.searchPanelFocusHandler) root.removeEventListener('focusin', old.searchPanelFocusHandler, false);
       if (old.search && old.search.input) {
         if (old.originalPlaceholder === null) old.search.input.removeAttribute('placeholder');
         else old.search.input.setAttribute('placeholder', old.originalPlaceholder);
@@ -1180,28 +2155,39 @@
         if (navStyle) restoreNavigation(navStyle);
         expandedWidth = Math.max(120, Math.min(240, rect(root).width || 160));
         layoutWidth = expandedWidth;
-        navStyle = { root: root, elements: [], routeItems: [], titleItems: [], shell: null, routeList: null, scrollRoot: null, widthNodes: [], rows: [], logos: [], footer: null, footerItems: [] };
+        navStyle = { root: root, elements: [], routeItems: [], titleItems: [], shell: null, routeList: null, scrollRoot: null, widthNodes: [], rows: [], logos: [], footer: null, footerItems: [], needsMotionPrepare: true };
       }
       activeNav = root;
       navStyle.routeList = findRouteList(root, routeItems);
       navStyle.scrollRoot = findRouteScrollRoot(navStyle.routeList, root);
+      var previousRowCount = navStyle.rows.length;
+      var previousWidthNodeCount = navStyle.widthNodes.length;
       navStyle.rows = navStyle.rows.filter(function (row) { return row.item.isConnected; });
       navStyle.widthNodes = navStyle.widthNodes.filter(function (node) { return node.isConnected; });
+      if (navStyle.rows.length !== previousRowCount || navStyle.widthNodes.length !== previousWidthNodeCount) navStyle.needsMotionPrepare = true;
+      var previousShell = navStyle.shell;
       var current = root.parentElement;
       var depth = 0;
       while (current && current !== doc.body && depth++ < 6) {
         if (/header-ui/.test(String(current.className || ''))) { navStyle.shell = current; break; }
         current = current.parentElement;
       }
+      if (navStyle.shell !== previousShell) navStyle.needsMotionPrepare = true;
       current = navStyle.routeList;
       depth = 0;
       while (current && depth++ < 12) {
         var box = rect(current);
-        if (box.left < 40 && box.width >= 64 && box.width <= 360 && navStyle.widthNodes.indexOf(current) < 0) navStyle.widthNodes.push(current);
+        if (box.left < 40 && box.width >= 64 && box.width <= 360 && navStyle.widthNodes.indexOf(current) < 0) {
+          navStyle.widthNodes.push(current);
+          navStyle.needsMotionPrepare = true;
+        }
         if (current === root) break;
         current = current.parentElement;
       }
-      if (navStyle.widthNodes.indexOf(root) < 0) navStyle.widthNodes.push(root);
+      if (navStyle.widthNodes.indexOf(root) < 0) {
+        navStyle.widthNodes.push(root);
+        navStyle.needsMotionPrepare = true;
+      }
       // Include fixed rail shells, including native footer, rather than clipping them.
       var descendants = [];
       try { descendants = root.querySelectorAll('div, a'); } catch (_) {}
@@ -1209,8 +2195,14 @@
         var element = descendants[n];
         var r = rect(element);
         var css = win.getComputedStyle(element);
-        if (css.position === 'fixed' && r.left < 40 && r.width >= 120 && r.width <= 240 && r.height > 100 && navStyle.widthNodes.indexOf(element) < 0) navStyle.widthNodes.push(element);
-        if (css.position === 'fixed' && r.top < 8 && r.height >= 40 && r.height <= 100 && navStyle.logos.indexOf(element) < 0) navStyle.logos.push(element);
+        if (css.position === 'fixed' && r.left < 40 && r.width >= 120 && r.width <= 240 && r.height > 100 && navStyle.widthNodes.indexOf(element) < 0) {
+          navStyle.widthNodes.push(element);
+          navStyle.needsMotionPrepare = true;
+        }
+        if (css.position === 'fixed' && r.top < 8 && r.height >= 40 && r.height <= 100 && navStyle.logos.indexOf(element) < 0) {
+          navStyle.logos.push(element);
+          navStyle.needsMotionPrepare = true;
+        }
       }
       routeItems.forEach(function (item) {
         var existing = null;
@@ -1218,6 +2210,7 @@
         var anchor = item.tagName === 'A' ? item : item.querySelector('a');
         var children = anchor ? Array.prototype.slice.call(anchor.children) : [];
         if (existing && existing.anchor === anchor && existing.children.length === children.length && existing.children.every(function (child, i) { return child.node === children[i]; })) return;
+        navStyle.needsMotionPrepare = true;
         var route = routeForElement(item);
         var row = { item: item, nodes: [], anchor: null, children: [] };
         var itemBox = rect(item);
@@ -1238,24 +2231,66 @@
         else navStyle.rows.push(row);
       });
       try {
+        var previousFooter = navStyle.footer;
+        var previousFooterItems = navStyle.footerItems;
         navStyle.footer = doc.getElementById('panel-menu');
-        if (navStyle.footer) navStyle.footerItems = Array.prototype.slice.call(navStyle.footer.querySelectorAll('.XXWRlaaY, .FErLRYP4'));
+        navStyle.footerItems = navStyle.footer ? Array.prototype.slice.call(navStyle.footer.querySelectorAll('.XXWRlaaY, .FErLRYP4')) : [];
+        var footerChanged = previousFooter !== navStyle.footer || previousFooterItems.length !== navStyle.footerItems.length;
+        if (!footerChanged) for (var f = 0; f < navStyle.footerItems.length; f++) {
+          if (previousFooterItems[f] !== navStyle.footerItems[f]) { footerChanged = true; break; }
+        }
+        if (footerChanged) navStyle.needsMotionPrepare = true;
       } catch (_) {}
+    }
+
+    function prepareNavigationMotionStyles() {
+      if (!navStyle || !navStyle.needsMotionPrepare) return;
+      navStyle.widthNodes.forEach(function (element) {
+        setNavigationStyle(navStyle, element, 'min-width', '0');
+        setNavigationStyle(navStyle, element, 'max-width', 'none');
+        setNavigationStyle(navStyle, element, 'flex-grow', '0');
+        setNavigationStyle(navStyle, element, 'flex-shrink', '0');
+        setNavigationStyle(navStyle, element, 'box-sizing', 'border-box');
+        setNavigationStyle(navStyle, element, 'transition-property', 'none');
+      });
+      navStyle.rows.forEach(function (row) {
+        row.nodes.forEach(function (element) {
+          setNavigationStyle(navStyle, element, 'min-width', '0');
+          setNavigationStyle(navStyle, element, 'max-width', 'none');
+          setNavigationStyle(navStyle, element, 'margin-left', 'auto');
+          setNavigationStyle(navStyle, element, 'margin-right', 'auto');
+          setNavigationStyle(navStyle, element, 'box-sizing', 'border-box');
+          setNavigationStyle(navStyle, element, 'transition-property', 'none');
+        });
+        if (row.anchor) {
+          setNavigationStyle(navStyle, row.anchor, 'padding-right', '0');
+          row.children.forEach(function (child, index) {
+            setNavigationStyle(navStyle, child.node, 'min-width', '0');
+            setNavigationStyle(navStyle, child.node, 'max-width', 'none');
+            setNavigationStyle(navStyle, child.node, 'flex-shrink', '0');
+            if (index > 0) {
+              setNavigationStyle(navStyle, child.node, 'overflow', 'hidden');
+              setNavigationStyle(navStyle, child.node, 'margin-left', '0');
+              setNavigationStyle(navStyle, child.node, 'margin-right', '0');
+            }
+          });
+        }
+      });
+      navStyle.needsMotionPrepare = false;
     }
 
     function applyNavigationFrame(width) {
       if (!navStyle) return;
       var p = collapseProgress(width);
+      if (p > 0) prepareNavigationMotionStyles();
+      else navStyle.needsMotionPrepare = true;
       navStyle.widthNodes.forEach(function (element) {
         if (p === 0) {
           ['width', 'min-width', 'max-width', 'flex-basis', 'flex-grow', 'flex-shrink', 'box-sizing', 'transition-property'].forEach(function (property) { restoreProperty(element, property); });
           return;
         }
-        ['width', 'min-width', 'max-width', 'flex-basis'].forEach(function (property) { setNavigationStyle(navStyle, element, property, width + 'px'); });
-        setNavigationStyle(navStyle, element, 'flex-grow', '0');
-        setNavigationStyle(navStyle, element, 'flex-shrink', '0');
-        setNavigationStyle(navStyle, element, 'box-sizing', 'border-box');
-        setNavigationStyle(navStyle, element, 'transition-property', 'none');
+        setNavigationStyle(navStyle, element, 'width', width + 'px');
+        setNavigationStyle(navStyle, element, 'flex-basis', width + 'px');
       });
       if (navStyle.shell) ['--navigation-width', '--navigation-expend-width'].forEach(function (property) {
         if (p === 0) restoreProperty(navStyle.shell, property);
@@ -1263,33 +2298,19 @@
       });
       navStyle.rows.forEach(function (row) {
         if (p === 0) {
-          row.nodes.concat(row.children.map(function (child) { return child.node; })).forEach(function (element) {
+          row.nodes.concat(row.anchor ? [row.anchor] : [], row.children.map(function (child) { return child.node; })).forEach(function (element) {
             Object.keys(element.__douyinSidebarStyle || {}).forEach(function (property) { restoreProperty(element, property); });
           });
           return;
         }
-        row.nodes.forEach(function (element) {
-          ['width', 'min-width', 'max-width'].forEach(function (property) { setNavigationStyle(navStyle, element, property, mix(expandedWidth - 32, 48, p) + 'px'); });
-          setNavigationStyle(navStyle, element, 'margin-left', 'auto');
-          setNavigationStyle(navStyle, element, 'margin-right', 'auto');
-          setNavigationStyle(navStyle, element, 'box-sizing', 'border-box');
-          setNavigationStyle(navStyle, element, 'transition-property', 'none');
-        });
+        var rowWidth = mix(expandedWidth - 32, 48, p) + 'px';
+        row.nodes.forEach(function (element) { setNavigationStyle(navStyle, element, 'width', rowWidth); });
         if (row.anchor) {
           setNavigationStyle(navStyle, row.anchor, 'padding-left', mix(16, 12, p) + 'px');
-          setNavigationStyle(navStyle, row.anchor, 'padding-right', '0');
-          row.children.forEach(function (child, i) {
-            var w = i === 0 ? mix(child.width || 36, 24, p) : child.width * (1 - p);
-            setNavigationStyle(navStyle, child.node, 'width', w + 'px');
-            setNavigationStyle(navStyle, child.node, 'min-width', w + 'px');
-            setNavigationStyle(navStyle, child.node, 'max-width', w + 'px');
-            setNavigationStyle(navStyle, child.node, 'flex-shrink', '0');
-            if (i > 0) {
-              setNavigationStyle(navStyle, child.node, 'opacity', String(Math.pow(1 - p, 2)));
-              setNavigationStyle(navStyle, child.node, 'overflow', 'hidden');
-              setNavigationStyle(navStyle, child.node, 'margin-left', '0');
-              setNavigationStyle(navStyle, child.node, 'margin-right', '0');
-            }
+          row.children.forEach(function (child, index) {
+            var childWidth = index === 0 ? mix(child.width || 36, 24, p) : child.width * (1 - p);
+            setNavigationStyle(navStyle, child.node, 'width', childWidth + 'px');
+            if (index > 0) setNavigationStyle(navStyle, child.node, 'opacity', String(Math.pow(1 - p, 2)));
           });
         }
       });
@@ -1450,7 +2471,7 @@
     function setCollapsed(collapsed) {
       doc.body.setAttribute(BODY_STATE, collapsed ? 'collapsed' : 'expanded');
       if (toggle) {
-        toggle.textContent = collapsed ? '›' : '‹';
+        toggle.textContent = '';
         var title = collapsed ? '展开导航栏' : '收起导航栏';
         toggle.setAttribute('title', title);
         toggle.setAttribute('aria-label', title);
@@ -1461,7 +2482,7 @@
     }
 
     function ensureToggle() {
-      if (toggle && toggle.isConnected) return toggle;
+      if (toggle && toggle.isConnected) { syncToggleVisibility(); return toggle; }
       toggle = doc.getElementById(TOGGLE_ID);
       if (toggle) return toggle;
       toggle = doc.createElement('button');
@@ -1470,7 +2491,7 @@
       toggle.setAttribute('title', '收起导航栏');
       toggle.setAttribute('aria-label', '收起导航栏');
       toggle.setAttribute('aria-expanded', 'true');
-      toggle.textContent = '‹';
+      toggle.textContent = '';
       toggle.style.setProperty('position', 'fixed', 'important');
       toggle.style.setProperty('top', '10px', 'important');
       toggle.style.setProperty('width', '32px', 'important');
@@ -1478,20 +2499,26 @@
       toggle.style.setProperty('padding', '0', 'important');
       toggle.style.setProperty('display', 'grid', 'important');
       toggle.style.setProperty('place-items', 'center', 'important');
-      toggle.style.setProperty('border', '1px solid rgba(255,255,255,.10)', 'important');
-      toggle.style.setProperty('border-radius', '8px', 'important');
-      toggle.style.setProperty('background', 'rgba(38,39,51,.96)', 'important');
+      toggle.style.setProperty('border', '0', 'important');
+      toggle.style.setProperty('border-radius', '50%', 'important');
+      toggle.style.setProperty('background', 'transparent', 'important');
+      toggle.style.setProperty('box-shadow', 'none', 'important');
+      toggle.style.setProperty('appearance', 'none', 'important');
+      toggle.style.setProperty('-webkit-app-region', 'no-drag', 'important');
       toggle.style.setProperty('color', '#f4f4f5', 'important');
-      toggle.style.setProperty('font', '26px/1 Arial, sans-serif', 'important');
+      toggle.style.setProperty('font-size', '0', 'important');
       toggle.style.setProperty('cursor', 'pointer', 'important');
-      toggle.style.setProperty('z-index', '2147483640', 'important');
+      toggle.style.setProperty('z-index', '501', 'important');
       toggle.addEventListener('click', function (event) {
         if (event && event.preventDefault) event.preventDefault();
         if (event && event.stopPropagation) event.stopPropagation();
+        syncToggleVisibility();
+        if (toggle.disabled) return;
         setCollapsed(doc.body.getAttribute(BODY_STATE) !== 'collapsed');
       }, true);
       doc.body.appendChild(toggle);
       if (api) api.toggle = toggle;
+      syncToggleVisibility();
       return toggle;
     }
 
@@ -1510,7 +2537,11 @@
         '[' + ROW_ATTRIBUTE + '="avatar"]:hover{' +
           'background-color:rgba(255,255,255,.09)!important;' +
         '}' +
-        '#' + TOGGLE_ID + ':hover{background:rgba(66,67,82,.98)!important;}' +
+        '#' + TOGGLE_ID + '::before{content:"";display:block;width:8px;height:8px;box-sizing:border-box;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateX(1px) rotate(135deg);pointer-events:none;}' +
+        '#' + TOGGLE_ID + '[aria-expanded="false"]::before{transform:translateX(-1px) rotate(-45deg);}' +
+        '#' + TOGGLE_ID + ':hover{background:rgba(255,255,255,.09)!important;}' +
+        '#' + TOGGLE_ID + ':focus-visible{outline:2px solid rgba(255,255,255,.7);outline-offset:2px;}' +
+        'body:has(' + DETAIL_SELECTOR + ':not([hidden]):not([aria-hidden="true"])) #' + TOGGLE_ID + ':not([data-douyin-sidebar-layout-detail-clear="true"]){visibility:hidden!important;pointer-events:none!important;}' +
         '[' + ROW_ATTRIBUTE + '="close"]:hover{background:rgba(220,45,65,.65)!important;}';
       (doc.head || doc.documentElement).appendChild(style);
     }
@@ -1569,7 +2600,7 @@
       ensureActionDock();
       var bottom = Math.max(8, win.innerHeight - (navStyle.footerItems && navStyle.footerItems.length ? 196 : foundControls.length ? 84 : 12));
       var minRows = Math.min(3, Math.max(1, foundActions.length));
-      var dockTop = Math.max(navBox.top + 96, Math.min(Math.max(navBottom + 14, navBox.top + 96), bottom - minRows * 42));
+      var dockTop = Math.max(navBox.top + 96, Math.min(Math.max(navBottom + 2, navBox.top + 96), bottom - minRows * 42));
       dockTop = Math.max(8, Math.min(dockTop, bottom - 42));
       var visibleRows = Math.max(1, Math.min(foundActions.length || 1, Math.floor((bottom - dockTop) / 42)));
       var dockHeight = Math.max(38, visibleRows * 42);
@@ -1605,7 +2636,7 @@
       Object.keys(actionStates).forEach(function (key) { syncActionPortals(actionStates[key], actionStates[key].shown !== false); });
       var button = ensureToggle();
       var nextTitle = collapsed ? '展开导航栏' : '收起导航栏';
-      button.textContent = collapsed ? '›' : '‹';
+      button.textContent = '';
       button.setAttribute('title', nextTitle);
       button.setAttribute('aria-label', nextTitle);
       button.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
@@ -1614,11 +2645,13 @@
       button.style.setProperty('left', Math.round(buttonX) + 'px', 'important');
       button.style.setProperty('right', 'auto', 'important');
       button.style.setProperty('display', 'grid', 'important');
+      syncToggleVisibility();
       installStyles();
       if (api) api.toggle = toggle;
       if (!spring) spring = createSidebarSpring(win, renderLayoutFrame);
       spring.setTarget(collapsed ? 72 : expandedWidth, layoutWidth || expandedWidth);
       rebindObserver();
+      if (playerMotion) playerMotion.refresh();
       return { version: VERSION, collapsed: collapsed, routes: routeItems.length, actions: activeKeys, navigationWidth: Math.round(navBox.width) };
     }
 
@@ -1643,6 +2676,9 @@
       if (navProbeTimer !== null) { win.clearInterval(navProbeTimer); navProbeTimer = null; }
       if (resizeHandler) win.removeEventListener('resize', resizeHandler, false);
       resizeHandler = null;
+      if (playerMotion) playerMotion.destroy();
+      playerMotion = null;
+      destroyPresentationGuard();
       suspendLayout();
       if (ownedStyle && ownedStyle.parentElement) ownedStyle.parentElement.removeChild(ownedStyle);
       ownedStyle = null;
@@ -1652,52 +2688,116 @@
       try { if (win.__DOUYIN_SIDEBAR_LAYOUT__ === api) win.__DOUYIN_SIDEBAR_LAYOUT__ = null; } catch (_) {}
     }
 
+    function popupMutationOwner(mutation) {
+      var candidates = [];
+      if (mutation && mutation.target) candidates.push(mutation.target);
+      var addedNodes = mutation && mutation.addedNodes || [];
+      for (var i = 0; i < addedNodes.length; i++) if (addedNodes[i]) candidates.push(addedNodes[i]);
+      var popupSignal = candidates.some(function (node) { return inPopupTree(node); });
+      var referenceMutation = mutation && (mutation.attributeName === 'aria-describedby' || mutation.attributeName === 'aria-controls' || mutation.attributeName === 'aria-owns' || mutation.attributeName === 'data-popupid');
+      if (!popupSignal && !referenceMutation) return null;
+
+      function contains(outer, inner) {
+        try { return outer === inner || !!(outer && outer.contains && outer.contains(inner)); } catch (_) { return false; }
+      }
+      var keys = Object.keys(actionStates);
+      for (var k = 0; k < keys.length; k++) {
+        var directState = actionStates[keys[k]];
+        if (!directState || !directState.root) continue;
+        for (var c = 0; c < candidates.length; c++) {
+          if (contains(directState.root, candidates[c])) return directState;
+          var portals = directState.portalRoots || [];
+          for (var q = 0; q < portals.length; q++) {
+            if (contains(portals[q], candidates[c]) || contains(candidates[c], portals[q])) return directState;
+          }
+        }
+      }
+
+      if (!popupSignal) return null;
+      var popupIds = Object.create(null);
+      function collectIds(node) {
+        if (!node || (!node.tagName && node.nodeType !== 1)) return;
+        var id = node.getAttribute && node.getAttribute('id');
+        if (id) popupIds[id] = true;
+        var descendants = [];
+        try { descendants = node.querySelectorAll('[id]'); } catch (_) {}
+        for (var d = 0; d < descendants.length; d++) {
+          id = descendants[d].getAttribute('id');
+          if (id) popupIds[id] = true;
+        }
+      }
+      candidates.forEach(function (node) { if (inPopupTree(node)) collectIds(node); });
+      if (!Object.keys(popupIds).length) return null;
+
+      var owner = null;
+      for (var s = 0; s < keys.length; s++) {
+        var state = actionStates[keys[s]];
+        if (!state || !state.root) continue;
+        var refs = [state.root];
+        try { refs = refs.concat(Array.prototype.slice.call(state.root.querySelectorAll('[aria-describedby], [aria-controls], [aria-owns], [data-popupid]'))); } catch (_) {}
+        var matchesReference = refs.some(function (element) {
+          return ['aria-describedby', 'aria-controls', 'aria-owns', 'data-popupid'].some(function (name) {
+            var raw = element.getAttribute(name);
+            return !!(raw && raw.split(/\s+/).some(function (id) { return popupIds[id]; }));
+          });
+        });
+        if (matchesReference) {
+          if (owner) return null;
+          owner = state;
+        }
+      }
+      return owner;
+    }
+
     var Observer = win.MutationObserver;
     if (Observer) {
       observer = new Observer(function (mutations) {
-        var popupOnly = mutations.length > 0;
-        for (var p = 0; p < mutations.length; p++) {
-          var mutation = mutations[p];
-          var ownedPopup = inPopupTree(mutation.target);
-          if (!ownedPopup && mutation.addedNodes) {
-            for (var a = 0; a < mutation.addedNodes.length; a++) {
-              var added = mutation.addedNodes[a];
-              if (added.nodeType === 1 && inPopupTree(added)) { ownedPopup = true; break; }
-            }
-          }
-          if (!ownedPopup) popupOnly = false;
-        }
-        // MutationObserver runs before paint: position new/visible native panels
-        // immediately instead of letting the header-era location flash for 180ms.
-        Object.keys(actionStates).forEach(function (key) { syncActionPortals(actionStates[key], actionStates[key].shown !== false); });
-        if (popupOnly) return;
+        var popupStates = [];
+        var refreshNeeded = false;
         for (var i = 0; i < mutations.length; i++) {
-          var target = mutations[i].target;
-          if (toggle && (target === toggle || toggle.contains(target))) continue;
-          scheduleRefresh();
-          break;
+          var mutation = mutations[i];
+          var owner = popupMutationOwner(mutation);
+          if (owner) {
+            if (popupStates.indexOf(owner) < 0) popupStates.push(owner);
+            continue;
+          }
+          var candidates = [mutation.target];
+          var added = mutation.addedNodes || [];
+          for (var n = 0; n < added.length; n++) if (added[n]) candidates.push(added[n]);
+          var popupOnlyMutation = candidates.some(function (node) { return inPopupTree(node); });
+          if (popupOnlyMutation) continue;
+          var target = mutation.target;
+          if (toggle && target && (target === toggle || toggle.contains(target))) continue;
+          refreshNeeded = true;
         }
+        // Only the owning native action is measured and repositioned. Unrelated
+        // portal class churn no longer walks every action state before painting.
+        popupStates.forEach(function (state) { syncActionPortals(state, state.shown !== false); });
+        if (refreshNeeded) scheduleRefresh();
       });
     }
     resizeHandler = scheduleRefresh;
     win.addEventListener('resize', resizeHandler, { passive: true });
     api = { version: VERSION, destroyed: false, refresh: refresh, destroy: destroy, toggle: toggle, getNavigation: function () { return activeNav; } };
     win.__DOUYIN_SIDEBAR_LAYOUT__ = api;
+    installPresentationGuard();
     installStyles();
     ensureToggle();
     refresh();
     rebindObserver();
     ensureNavProbe();
+    if (typeof playerMotionFactory === 'function' && doc.addEventListener && doc.removeEventListener) playerMotion = playerMotionFactory(win, doc);
     return api;
   }
 
   if (typeof module === 'object' && module.exports && typeof window === 'undefined') {
     module.exports = installInPage;
+    module.exports.createPlayerMotion = createPlayerMotion;
     return;
   }
   try {
     var electron = require('electron');
-    electron.webFrame.executeJavaScript('(' + installInPage.toString() + ')();').catch(function (error) {
+    electron.webFrame.executeJavaScript('(' + installInPage.toString() + ')(window,document,(' + createPlayerMotion.toString() + '));').catch(function (error) {
       try { console.warn('[Douyin Sidebar Layout] renderer injection failed:', error && error.message); } catch (_) {}
     });
   } catch (error) {

@@ -8,13 +8,36 @@
  */
 const assert = require('node:assert/strict');
 const install = require('../src/sidebar.js');
+let activeFrameCounter = null;
+const motionLayoutProperties = new Set(['width','height','min-width','max-width','min-height','max-height','flex-basis','flex-grow','flex-shrink','padding','margin','gap','left','top','right','bottom','position']);
 
 class Style {
   constructor() { this.values = Object.create(null); this.priorities = Object.create(null); }
-  setProperty(name, value, priority = '') { this.values[name] = String(value); this.priorities[name] = priority; }
+  setProperty(name, value, priority = '') {
+    const next = String(value);
+    const changed = this.getPropertyValue(name) !== next || this.getPropertyPriority(name) !== priority;
+    if (activeFrameCounter) {
+      activeFrameCounter.styleCalls += 1;
+      if (changed) {
+        activeFrameCounter.effectiveStyleWrites += 1;
+        if (motionLayoutProperties.has(name)) activeFrameCounter.layoutStyleWrites += 1;
+      }
+    }
+    this.values[name] = next; this.priorities[name] = priority;
+  }
   getPropertyValue(name) { return this.values[name] || ''; }
   getPropertyPriority(name) { return this.priorities[name] || ''; }
-  removeProperty(name) { delete this.values[name]; delete this.priorities[name]; }
+  removeProperty(name) {
+    const changed = this.getPropertyValue(name) !== '';
+    if (activeFrameCounter) {
+      activeFrameCounter.styleCalls += 1;
+      if (changed) {
+        activeFrameCounter.effectiveStyleWrites += 1;
+        if (motionLayoutProperties.has(name)) activeFrameCounter.layoutStyleWrites += 1;
+      }
+    }
+    delete this.values[name]; delete this.priorities[name];
+  }
 }
 
 class Element {
@@ -45,9 +68,10 @@ class Element {
   removeAttribute(n){delete this.attributes[n];}
   matches(selector){return matches(this,selector);}
   closest(selector){let n=this;while(n){if(selector.split(',').some(s=>matches(n,s.trim())))return n;n=n.parentElement;}return null;}
-  querySelectorAll(selector){return descendants(this).filter(n=>selector.split(',').some(s=>matches(n,s.trim())));}
+  querySelectorAll(selector){if(activeFrameCounter)activeFrameCounter.selectorReads+=1;return descendants(this).filter(n=>selector.split(',').some(s=>matches(n,s.trim())));}
   querySelector(selector){return this.querySelectorAll(selector)[0]||null;}
   getBoundingClientRect(){
+    if(activeFrameCounter){activeFrameCounter.rectReads+=1;if(activeFrameCounter.watchRectNodes&&activeFrameCounter.watchRectNodes.has(this))activeFrameCounter.unrelatedRectReads+=1;}
      for(let n=this;n;n=n.parentElement)if(n.getAttribute('data-douyin-sidebar-layout-hidden')==='true')return {left:0,top:0,right:0,bottom:0,width:0,height:0,x:0,y:0};
     const widthValue=this.style.getPropertyValue('width'),heightValue=this.style.getPropertyValue('height');
     let width=parseFloat(widthValue),height=parseFloat(heightValue);
@@ -113,7 +137,7 @@ class Document {
 }
 function makeWindow(doc){let timer=0;const pending=new Map(),observers=[];return{
   document:doc,location:{hostname:'www.douyin.com'},innerWidth:1440,innerHeight:900,_observers:observers,
-  getComputedStyle(node,pseudo){let hidden=false;for(let n=node;n;n=n.parentElement)if(n.getAttribute('data-douyin-sidebar-layout-hidden')==='true')hidden=true;return{display:hidden?'none':node.style.getPropertyValue('display')||'block',visibility:node.style.getPropertyValue('visibility')||'visible',opacity:node.style.getPropertyValue('opacity')||'1',overflowY:node.style.getPropertyValue('overflow-y')||'visible',position:node.style.getPropertyValue('position')||'static',backgroundImage:'none',content:'normal'};},
+  getComputedStyle(node,pseudo){if(activeFrameCounter)activeFrameCounter.computedReads+=1;let hidden=false;for(let n=node;n;n=n.parentElement)if(n.getAttribute('data-douyin-sidebar-layout-hidden')==='true')hidden=true;return{display:hidden?'none':node.style.getPropertyValue('display')||'block',visibility:node.style.getPropertyValue('visibility')||'visible',opacity:node.style.getPropertyValue('opacity')||'1',overflowY:node.style.getPropertyValue('overflow-y')||'visible',position:node.style.getPropertyValue('position')||'static',backgroundImage:'none',content:'normal'};},
   setTimeout(fn){const id=++timer;pending.set(id,fn);return id;},clearTimeout(id){pending.delete(id);},flushTimeouts(){const jobs=[...pending.values()];pending.clear();jobs.forEach(fn=>fn());},
   setInterval(){return ++timer;},clearInterval(){},addEventListener(){},removeEventListener(){},MutationObserver:class{constructor(callback){this.callback=callback;this.targets=[];observers.push(this);}observe(node,options){this.targets.push({node,options});}disconnect(){this.targets=[];}}
 };}
@@ -173,7 +197,9 @@ function buildFixture({deferExtras=false,nativeAvatarMenu=false,deferToolbar=fal
    searchInput.style.setProperty('width','180px');searchInput.style.setProperty('font-size','14px');
    const searchDivider=el(doc,searchBar,'div',{class:'S5q6TZQt'},{left:390,top:16,width:1,height:24});
    const searchButton=el(doc,searchBar,'button',{'data-e2e':'searchbar-button'},{left:396,top:10,width:80,height:36});
+   searchButton.style.setProperty('left','2px');
    const searchIcon=el(doc,searchButton,'svg',{}, {left:402,top:18,width:18,height:18});
+   el(doc,searchIcon,'path',{fill:'#000'}, {left:402,top:18,width:18,height:18});
    const searchTitle=el(doc,searchButton,'span',{class:'btn-title'},{left:425,top:18,width:48,height:20},'搜索');
    let nativeSearchClicks=0;const nativeSearchClick=()=>{nativeSearchClicks++;};searchButton.addEventListener('click',nativeSearchClick);
    const suggestions=el(doc,searchRoot,'div',{class:'mahkhHpk'},{left:190,top:50,width:2306,height:420});
@@ -353,6 +379,9 @@ function assertActionMetrics(f){
   assert.equal(f.searchInput.getAttribute('placeholder'),'搜索');
   assert.equal(f.searchIcon.style.getPropertyValue('width'),'24px');
   assert.equal(f.searchIcon.style.getPropertyValue('height'),'24px');
+  assert.equal(f.searchIcon.style.getPropertyValue('color'),'rgba(255,255,255,.75)','magnifier owns its contrast through native focused-state color changes');
+  assert.equal(f.searchIcon.style.getPropertyValue('fill'),'currentColor');
+  assert.equal(f.searchIcon.querySelector('path').style.getPropertyValue('fill'),'rgba(255,255,255,.75)','native explicit black path fill cannot override dark-rail contrast');
   assert.equal(f.searchRoot.querySelector('.mahkhHpk'),f.suggestions);
   assert.equal(f.suggestions.style.getPropertyValue('width'),'420px','native oversized suggestions are clamped to 420px');
   assert.equal(f.suggestions.style.getPropertyValue('max-width'),'420px');
@@ -449,7 +478,7 @@ function assertDestroyed(f,api,ownedLabels){
   const f=buildFixture();
   const api=install(f.win,f.doc);
   assert.equal(typeof api.refresh,'function');
-  assert.equal(api.version,'1.3.0');
+  assert.equal(api.version,'1.4.0');
   assert.equal(f.win.requestAnimationFrame,undefined,'this fixture deliberately exercises immediate no-rAF spring settlement');
   assertHiddenEntries(f);assertSearchAndHeader(f,api);assertNoticePanel(f);
   assert.equal(f.doc.querySelectorAll('[data-douyin-sidebar-layout-action]').length,10);
@@ -486,7 +515,7 @@ function assertDestroyed(f,api,ownedLabels){
   assert.equal(f.right.getBoundingClientRect().left,72,'content flex rail should shrink with navigation');
   assert.equal(f.actions[3].root.style.getPropertyValue('width'),'48px');
   assert.equal(f.actions[3].trigger.style.getPropertyValue('display'),'flex');
-  assert.equal(f.actions[3].trigger.querySelector('i').style.getPropertyValue('display'),'');
+  assert.equal(f.actions[3].trigger.querySelector('i').style.getPropertyValue('display'),'flex','the native message icon keeps a visible normalized slot');
   assertCollapsedRail(f);assertActionMetrics(f);assertNativeClicks(f);assertSearchAndHeader(f,api);assertNoticePanel(f);
   const focusBefore=f.searchInput._focusCount||0,submitBefore=f.nativeSearchClicks;
   click(f.searchButton);
@@ -664,7 +693,9 @@ function assertDestroyed(f,api,ownedLabels){
     assert.equal(route.anchor.children[1],fresh,'only the second anchor child is replaced');
     for(let i=0;i<3;i++){
       api.refresh();
-      for(const property of ['width','min-width','max-width'])assert.equal(fresh.style.getPropertyValue(property),'0px','collapsed replacement label is controlled through '+property);
+      assert.equal(fresh.style.getPropertyValue('width'),'0px','collapsed replacement label animates only its width');
+       assert.equal(fresh.style.getPropertyValue('min-width'),'0','collapsed replacement label keeps a cached minimum width');
+       assert.equal(fresh.style.getPropertyValue('max-width'),'none','collapsed replacement label keeps a cached maximum width');
       assert.equal(fresh.style.getPropertyValue('opacity'),'0');
       assert.equal(fresh.style.getPropertyValue('overflow'),'hidden');
       assert.equal(route.icon.style.getPropertyValue('width'),'24px');
@@ -716,4 +747,270 @@ function assertDestroyed(f,api,ownedLabels){
   assert.deepEqual(inlineStyles(f.userMenuIcon),nativeIconStyles);
 })();
 
-console.log('sidebar smoke tests: PASS (native controls/footer/logo, late mount/compressed header, metrics, lifecycle, popup/observer/wheel/action+route React remount, fractional scroll/badge, avatar menu)');
+(function animatedFrameWriteBudgetAndTargetedPopupObserver(){
+  const f=buildFixture({nativeAvatarMenu:true});
+  let now=0,nextId=0,maxPending=0;
+  const pending=new Map();
+  f.win.performance={now:()=>now};
+  f.win.requestAnimationFrame=callback=>{const id=nextId++;pending.set(id,callback);maxPending=Math.max(maxPending,pending.size);return id;};
+  f.win.cancelAnimationFrame=id=>pending.delete(id);
+  const api=install(f.win,f.doc);
+  const observer=f.win._observers[0];
+  assert.ok(observer,'animation fixture must install the native mutation observer');
+
+  const popupMeasure={styleCalls:0,effectiveStyleWrites:0,layoutStyleWrites:0,rectReads:0,computedReads:0,selectorReads:0,unrelatedRectReads:0,watchRectNodes:new Set([f.noticePanel])};
+  activeFrameCounter=popupMeasure;
+  try { observer.callback([{type:'attributes',attributeName:'class',target:f.popup,addedNodes:[]}]); }
+  finally { activeFrameCounter=null; }
+  assert.equal(popupMeasure.unrelatedRectReads,0,'an upload popup class change must not measure the unrelated notification panel');
+  const structuralMeasure={styleCalls:0,effectiveStyleWrites:0,layoutStyleWrites:0,rectReads:0,computedReads:0,selectorReads:0};
+  activeFrameCounter=structuralMeasure;
+  try { observer.callback([{type:'attributes',attributeName:'class',target:f.nav,addedNodes:[]}]); }
+  finally { activeFrameCounter=null; }
+  assert.equal(structuralMeasure.rectReads,0,'a structural mutation only queues refresh; it does not synchronously rescan portals');
+  assert.equal(structuralMeasure.selectorReads,0);
+  f.win.flushTimeouts();
+
+  function newFrameCounter(){return{styleCalls:0,effectiveStyleWrites:0,layoutStyleWrites:0,rectReads:0,computedReads:0,selectorReads:0};}
+  function advanceFrame(){
+    assert.ok(pending.size>0,'a spring frame must be pending');
+    now+=1000/60;
+    const jobs=Array.from(pending.values());pending.clear();
+    const sample=newFrameCounter();
+    activeFrameCounter=sample;
+    try { jobs.forEach(callback=>callback(now)); }
+    finally { activeFrameCounter=null; }
+    assert.ok(pending.size<=1,'sidebar animation must keep one pending rAF');
+    return sample;
+  }
+  function runUntilIdle(){
+    const frames=[];
+    while(pending.size){assert.ok(frames.length<180,'sidebar spring settles within 180 frames');frames.push(advanceFrame());}
+    return frames;
+  }
+  click(api.toggle);
+  const collapseFrames=runUntilIdle();
+  assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),'collapsed');
+  assert.equal(f.nav.style.getPropertyValue('width'),'72px');
+  assert.ok(collapseFrames.length>=30&&collapseFrames.length<=40,'measured integration run should exercise the full spring');
+  collapseFrames.forEach((frame,index)=>{
+    assert.equal(frame.rectReads,0,'no geometry reads in animation frame '+index);
+    assert.equal(frame.computedReads,0,'no computed style reads in animation frame '+index);
+    assert.equal(frame.selectorReads,0,'no selector scans in animation frame '+index);
+  });
+  const steadyCollapse=collapseFrames.slice(1);
+  assert.ok(Math.max(...steadyCollapse.map(frame=>frame.effectiveStyleWrites))<=150,'steady collapse frame writes stay at or below 150');
+  assert.ok(Math.max(...steadyCollapse.map(frame=>frame.layoutStyleWrites))<=125,'steady collapse layout-property writes stay at or below 125');
+
+  const beforeReverse=f.nav.getBoundingClientRect().width;
+  click(api.toggle);
+  assert.equal(pending.size,1,'reversing mid-motion reuses the existing rAF chain');
+  const reverseFrame=advanceFrame();
+  const afterReverse=f.nav.getBoundingClientRect().width;
+  assert.ok(Math.abs(afterReverse-beforeReverse)<24,'reversal remains position-continuous without endpoint snapping');
+  assert.equal(reverseFrame.rectReads,0);
+  assert.equal(reverseFrame.computedReads,0);
+  assert.equal(reverseFrame.selectorReads,0);
+  const expandFrames=[reverseFrame].concat(runUntilIdle());
+  assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),'expanded');
+  const steadyExpand=expandFrames.slice(1,-1);
+  assert.ok(steadyExpand.length>0);
+  assert.ok(Math.max(...steadyExpand.map(frame=>frame.effectiveStyleWrites))<=150,'steady expand frame writes stay at or below 150');
+  assert.ok(Math.max(...steadyExpand.map(frame=>frame.layoutStyleWrites))<=125,'steady expand layout-property writes stay at or below 125');
+  assert.equal(maxPending,1);
+
+  click(api.toggle);
+  advanceFrame();
+  const ownedLabels=[f.avatarTrigger,...f.controls.map(control=>control.root)].map(root=>root.querySelector('[data-douyin-sidebar-layout-label]'));
+  api.destroy();
+  assert.equal(pending.size,0,'destroy cancels a mid-animation rAF');
+  assertDestroyed(f,api,ownedLabels);
+  console.log('rAF sidebar writes: collapse '+collapseFrames.length+' frames, p95 '+collapseFrames.slice(1).map(frame=>frame.effectiveStyleWrites).sort((a,b)=>a-b)[Math.ceil((collapseFrames.length-1)*0.95)-1]+' writes/frame, max steady '+Math.max(...steadyCollapse.map(frame=>frame.effectiveStyleWrites))+' writes/'+Math.max(...steadyCollapse.map(frame=>frame.layoutStyleWrites))+' layout writes; reverse/expand and targeted popup sync verified');
+})();
+
+/*
+ * Merge this block immediately before tests/sidebar.smoke.js's final console.log.
+ * Also update the existing expected api.version from 1.3.0 to 1.4.0.
+ * It relies on the file's existing Element/el/buildFixture/install helpers.
+ * The fixture has no CSS layout engine, so this block verifies owned CSS contracts,
+ * native parent/event preservation, viewport sizing inputs, guard state, and cleanup.
+ * Keep the separate real-Douyin geometry check in the root's runtime checklist.
+ */
+
+// Add the native nodeType discriminator missing from the minimal DOM fixture.
+Element.prototype.nodeType=1;
+
+// Add only the Document event methods needed by the fullscreen guard.
+Document.prototype.addEventListener = function (type, fn) {
+  (this._listeners ||= Object.create(null))[type] ||= [];
+  this._listeners[type].push(fn);
+};
+Document.prototype.removeEventListener = function (type, fn) {
+  const list = this._listeners && this._listeners[type] || [];
+  this._listeners[type] = list.filter((candidate) => candidate !== fn);
+};
+Document.prototype.dispatchEvent = function (event) {
+  for (const fn of [...(this._listeners && this._listeners[event.type] || [])]) fn.call(this, event);
+  return true;
+};
+
+(function layoutV14SearchPanelsAndNativeRows(){
+  const f=buildFixture();
+  const nativeInputStyles=inlineStyles(f.searchInput),nativeButtonStyles=inlineStyles(f.searchButton);
+  const api=install(f.win,f.doc);
+  const originalPanelStyles=new Map();
+  const historyPanel=el(f.doc,f.searchBar,'div',{class:'sYw1LTOe TZk3NEdv'},{left:14,top:718,width:130,height:575});
+  historyPanel.style.setProperty('display','none');
+  const historyInner=el(f.doc,historyPanel,'div',{class:'MhqtMkwi'},{left:14,top:723,width:134,height:570});
+  const historyScroll=el(f.doc,historyInner,'div',{class:'jCxWc0bl'},{left:15,top:734,width:130,height:558});
+  historyScroll.style.setProperty('overflow-y','auto');
+  const history=el(f.doc,historyScroll,'div',{'data-e2e':'search-history-container'},{left:11,top:763,width:122,height:70});
+  const historyItem=el(f.doc,history,'button',{}, {left:20,top:770,width:100,height:28},'最近搜索');
+  const guess=el(f.doc,historyScroll,'div',{'data-e2e':'search-guess-container'},{left:19,top:882,width:114,height:128});
+  const hot=el(f.doc,historyScroll,'div',{'data-e2e':'search-hot-container'},{left:19,top:1060,width:114,height:222});
+  let historyClicks=0;historyItem.addEventListener('click',()=>{historyClicks++;});
+  [historyPanel,historyInner,historyScroll].forEach((node)=>originalPanelStyles.set(node,inlineStyles(node)));
+  const originalParents=[historyPanel.parentElement,historyInner.parentElement,historyScroll.parentElement,history.parentElement,guess.parentElement,hot.parentElement];
+
+  api.refresh();
+  assert.equal(historyPanel.parentElement,f.searchBar,'native panel remains a direct child of its original search bar');
+  assert.equal(historyInner.parentElement,historyPanel);
+  assert.equal(historyScroll.parentElement,historyInner);
+  assert.equal(historyPanel.style.getPropertyValue('width'),'420px','the actual history/guess/hot shell receives the bounded native panel width');
+  assert.equal(historyPanel.style.getPropertyValue('max-width'),'420px');
+  assert.equal(historyPanel.style.getPropertyValue('position'),'fixed');
+  assert.equal(historyPanel.style.getPropertyValue('left'),'168px','expanded panel starts 8px beyond the current 160px rail');
+  assert.equal(historyInner.style.getPropertyValue('width'),'100%');
+  assert.equal(historyScroll.style.getPropertyValue('width'),'100%');
+  assert.equal(historyScroll.style.getPropertyValue('overflow-y'),'auto','the original native scroll path remains scrollable');
+  assert.ok(parseFloat(historyScroll.style.getPropertyValue('max-height'))<=f.win.innerHeight-16);
+  assert.equal(history.getAttribute('data-e2e'),'search-history-container');
+  assert.equal(guess.getAttribute('data-e2e'),'search-guess-container');
+  assert.equal(hot.getAttribute('data-e2e'),'search-hot-container');
+  assert.deepEqual(inlineStyles(history),[],'native history content styling is untouched');
+  assert.deepEqual(inlineStyles(guess),[],'native guess content styling is untouched');
+  assert.deepEqual(inlineStyles(hot),[],'native hot content styling is untouched');
+  assert.equal(f.suggestions.style.getPropertyValue('width'),'420px','the older .mahkhHpk adaptation is retained');
+  assert.ok(parseFloat(f.suggestions.style.getPropertyValue('left'))>=168,'the older suggestions panel uses the same rail-right anchor');
+
+  historyPanel.style.removeProperty('display');
+  // Native UI opened the panel after installation; teardown preserves that live state.
+  originalPanelStyles.set(historyPanel,originalPanelStyles.get(historyPanel).filter(([name])=>name!=='display'));
+  api.refresh();
+  assert.equal(historyPanel.style.getPropertyValue('width'),'420px','opening an existing native panel re-applies its outer size');
+  assert.equal(historyPanel.getBoundingClientRect().left,168);
+  const dock=f.doc.getElementById('douyin-sidebar-layout-action-dock');
+  const lastRoute=f.routeRows[7].item.getBoundingClientRect();
+  assert.equal(dock.style.getPropertyValue('top'),(lastRoute.bottom+2)+'px','dock begins two pixels after the final native route row');
+
+  for(const label of ['壁纸','通知','消息','投稿']){
+    const action=f.actions.find((item)=>item.label===label);
+    const labelNode=action.root.querySelector('[data-douyin-sidebar-layout-label]');
+    assert.ok(labelNode,label+' keeps a text label');
+    const slot=labelNode.parentElement;
+    assert.equal(slot.style.getPropertyValue('gap'),'12px',label+' uses the route row text gap');
+    assert.equal(slot.style.getPropertyValue('padding'),'0 16px',label+' uses the route row inset');
+    assert.equal(labelNode.style.getPropertyValue('font-size'),'16px');
+    const icon=slot.querySelector('svg, i, img');
+    assert.ok(icon,label+' keeps its original icon node');
+    assert.equal(icon.style.getPropertyValue('width'),'24px');
+    assert.equal(icon.style.getPropertyValue('height'),'24px');
+    assert.equal(icon.style.getPropertyValue('padding'),'0');
+    assert.equal(icon.style.getPropertyValue('border'),'0');
+    assert.equal(action.root.parentElement,f.group,'the native toolbar component is not moved into the dock');
+  }
+  const searchButton=f.searchButton,searchInput=f.searchInput;
+  assert.equal(searchButton.parentElement,f.searchBar,'search DOM order and parents remain native');
+  assert.equal(searchButton.style.getPropertyValue('order'),'-1','search icon is visually leading without moving the native button');
+  assert.equal(searchButton.style.getPropertyValue('width'),'24px');
+  assert.equal(searchButton.style.getPropertyValue('border'),'0');
+  assert.equal(searchButton.style.getPropertyValue('background'),'transparent');
+  assert.equal(searchButton.style.getPropertyValue('left'),'0','native relative search-button offset is neutralized');
+  assert.equal(searchInput.style.getPropertyValue('font-size'),'16px');
+  assert.equal(f.searchFrame.style.getPropertyValue('order'),'0');
+  const authoredPanelListener=listeners(historyItem);
+
+  click(api.toggle);
+  assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),'collapsed');
+  assert.equal(api.toggle.style.getPropertyValue('width'),'32px','toggle retains its 32px hit target');
+  assert.equal(api.toggle.style.getPropertyValue('height'),'32px');
+  assert.equal(api.toggle.style.getPropertyValue('border'),'0');
+  assert.equal(api.toggle.style.getPropertyValue('background'),'transparent');
+  assert.equal(api.toggle.style.getPropertyValue('-webkit-app-region'),'no-drag');
+  const ownedStyle=f.doc.getElementById('douyin-sidebar-layout-style');
+  assert.ok(ownedStyle.textContent.includes('::before'),'the chevron is drawn in CSS');
+  assert.ok(ownedStyle.textContent.includes(':focus-visible'),'toggle has a visible keyboard focus style');
+  assert.ok(ownedStyle.textContent.includes(':has(#dy-modal-video-container-waterFall'),'CSS guard targets the confirmed Douyin video detail id');
+  assert.ok(!ownedStyle.textContent.includes(':has([role="dialog"]'),'generic dialogs do not suppress the toggle');
+  assert.equal(searchButton.style.getPropertyValue('width'),'24px');
+  assert.equal(searchButton.parentElement,f.searchBar);
+  assert.equal(historyPanel.style.getPropertyValue('left'),'80px','collapsed panel stays 8px beyond the 72px rail');
+  const beforeNativeClick=historyClicks;
+  click(historyItem);
+  assert.equal(historyClicks,beforeNativeClick+1,'native history selection still receives clicks');
+  assert.equal(f.doc.body.getAttribute('data-douyin-sidebar-layout'),'collapsed','clicking inside the history popup does not collapse-toggle the search row');
+  const wheel={type:'wheel',bubbles:true,deltaY:42,preventDefault(){this.defaultPrevented=true;}};
+  historyScroll.dispatchEvent(wheel);
+  assert.equal(wheel.defaultPrevented,undefined,'native history scrolling is not intercepted by the dock wheel handler');
+
+  // A Douyin video-author avatar inside the detail is not the account avatar.
+  const detail=el(f.doc,f.app,'div',{id:'dy-modal-video-container-waterFall','data-e2e':'modal-video-container',class:'modal-video-container'},{left:0,top:0,width:1440,height:900});
+  detail.style.setProperty('position','fixed');detail.style.setProperty('z-index','504');
+  const slideList=el(f.doc,detail,'div',{id:'slidelist',class:'isCssFullScreen'},{left:0,top:0,width:1440,height:900});
+  const videoAuthor=el(f.doc,slideList,'a',{'data-e2e':'video-avatar'},{left:1300,top:400,width:64,height:64});
+  el(f.doc,videoAuthor,'img',{'data-e2e':'live-avatar'},{left:1310,top:410,width:40,height:40});
+  const observers=f.win._observers;
+  const discovery=observers.find((observer)=>observer.targets.some((target)=>target.node===f.doc.body&&target.options.subtree));
+  assert.ok(discovery,'the narrow child-list detail discovery observer is installed');
+  discovery.callback([{type:'childList',target:f.app,addedNodes:[detail],removedNodes:[]}]);
+  assert.equal(api.toggle.style.getPropertyValue('visibility'),'hidden','the confirmed native detail immediately hides the toggle');
+  assert.equal(api.toggle.getAttribute('aria-hidden'),'true');
+  assert.equal(api.toggle.disabled,true);
+  assert.equal(f.doc.querySelector('[data-douyin-sidebar-layout-action="avatar"]'),f.avatar,'detail author imagery does not replace the toolbar account avatar');
+  assert.equal(videoAuthor.getAttribute('data-douyin-sidebar-layout-action'),null);
+
+  // An unrelated account menu with role=dialog remains independent of the detail guard.
+  detail.parentElement.removeChild(detail);
+  discovery.callback([{type:'childList',target:f.app,addedNodes:[],removedNodes:[detail]}]);
+  assert.equal(api.toggle.style.getPropertyValue('visibility'),'');
+  const accountMenu=el(f.doc,f.doc.body,'div',{class:'account-menu',role:'dialog'},{left:900,top:20,width:300,height:500});
+  discovery.callback([{type:'childList',target:f.doc.body,addedNodes:[accountMenu],removedNodes:[]}]);
+  assert.equal(api.toggle.style.getPropertyValue('visibility'),'','a generic account menu does not hide the toggle');
+
+  const fullscreenMarker={};f.doc.fullscreenElement=fullscreenMarker;
+  f.doc.dispatchEvent({type:'fullscreenchange'});
+  assert.equal(api.toggle.style.getPropertyValue('visibility'),'hidden','native fullscreen also hides the toggle');
+  f.doc.fullscreenElement=null;f.doc.dispatchEvent({type:'fullscreenchange'});
+  assert.equal(api.toggle.style.getPropertyValue('visibility'),'');
+
+  const parents=[historyPanel.parentElement,historyInner.parentElement,historyScroll.parentElement,history.parentElement,guess.parentElement,hot.parentElement];
+  assert.deepEqual(parents,originalParents,'all native history/guess/hot DOM ancestry stays unchanged');
+  assert.deepEqual(listeners(historyItem),authoredPanelListener,'native history click listener is not replaced');
+  api.destroy();
+  assert.deepEqual(inlineStyles(historyPanel),originalPanelStyles.get(historyPanel),'destroy restores history shell styles and priorities');
+  assert.deepEqual(inlineStyles(historyInner),originalPanelStyles.get(historyInner),'destroy restores panel inner styles and priorities');
+  assert.deepEqual(inlineStyles(historyScroll),originalPanelStyles.get(historyScroll),'destroy restores native scroll styles and priorities');
+  assert.deepEqual(inlineStyles(searchInput),nativeInputStyles,'destroy restores input styles and priorities');
+  assert.deepEqual(inlineStyles(searchButton),nativeButtonStyles,'destroy restores search button styles and priorities');
+  assert.equal(historyPanel.parentElement,f.searchBar);
+  assert.equal(historyItem.parentElement,history);
+  assert.equal(listeners(historyItem).length,authoredPanelListener.length);
+  assert.ok(f.win._observers.every((observer)=>observer.targets.length===0),'destroy disconnects both the original and presentation observers');
+})();
+
+(function narrowSearchPanelTracksRailWidth(){
+  const f=buildFixture();f.win.innerWidth=400;
+  const api=install(f.win,f.doc);
+  const panel=el(f.doc,f.searchBar,'div',{class:'sYw1LTOe TZk3NEdv'},{left:14,top:718,width:130,height:575});
+  api.refresh();
+  for(const state of ['expanded','collapsed','expanded']){
+    if(f.doc.body.getAttribute('data-douyin-sidebar-layout')!==state)click(api.toggle);
+    const rail=f.nav.getBoundingClientRect(),box=panel.getBoundingClientRect();
+    assert.equal(box.left,rail.right+8,'narrow popup remains beside current rail');
+    assert.ok(box.right<=f.win.innerWidth-8,'narrow popup width stays inside viewport during endpoint changes');
+    assert.equal(box.width,Math.min(420,f.win.innerWidth-rail.right-16));
+  }
+  api.destroy();
+})();
+
+console.log('sidebar smoke tests: PASS (native controls/footer/logo, late mount/compressed header, metrics, lifecycle, popup/observer/wheel/action+route React remount, fractional scroll/badge, avatar menu, animated rAF write budget)');
